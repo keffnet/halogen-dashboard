@@ -1,9 +1,9 @@
 // The dashboard state: one SSE connection for live values, and one series
 // buffer for the selected time range.
 
-import { fetchEvents, fetchSeries } from './api';
+import { fetchBackends, fetchEvents, fetchSeries } from './api';
 import { mergeIntervals, TimeBuffer, type Interval } from './buffer';
-import type { Amend, CacheInfo, HEvent, Info, Sample, Series, Snapshot, Totals } from './types';
+import type { Amend, Backend, CacheInfo, HEvent, Info, Sample, Series, Snapshot, Totals } from './types';
 
 export type RangeId = 'live' | '15m' | '1h' | '6h' | '24h' | '7d' | '30d';
 
@@ -75,6 +75,8 @@ class Dashboard {
   /** Time of the last message on the stream. */
   lastMessage = $state(0);
   range = $state<RangeId>(readRange());
+  backend = $state(new URLSearchParams(location.search).get('backend') || 'all');
+  backends = $state.raw<Backend[]>([]);
   /** Bumped when chart data changes. Charts and sparklines redraw on it. */
   version = $state(0);
   /** Bumped when the live 5-minute buffer changes. */
@@ -105,6 +107,8 @@ class Dashboard {
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private refreshTimer: ReturnType<typeof setInterval> | undefined;
   private clockTimer: ReturnType<typeof setInterval> | undefined;
+  private discovery: AbortController | null = null;
+  private discoveryTimer: ReturnType<typeof setTimeout> | undefined;
   private abort: AbortController | null = null;
   private liveAbort: AbortController | null = null;
   private liveLoading = false;
@@ -121,6 +125,14 @@ class Dashboard {
     return this.range === 'live';
   }
 
+  get isAggregate(): boolean {
+    return this.backend === 'all' && this.backends.length > 1;
+  }
+
+  backendName(id: string): string {
+    return this.backends.find((backend) => backend.id === id)?.name ?? id;
+  }
+
   /** Events for the event log, newest first. */
   get logEvents(): HEvent[] {
     return [...(this.isLive ? this.events : this.histEvents)].reverse();
@@ -132,6 +144,7 @@ class Dashboard {
   }
 
   start(): void {
+    void this.discoverBackends();
     this.connect();
     this.loadLive();
     this.applyRange();
@@ -145,10 +158,54 @@ class Dashboard {
 
   stop(): void {
     this.es?.close();
+    this.es = null;
+    this.discovery?.abort();
+    this.abort?.abort();
+    this.liveAbort?.abort();
+    clearTimeout(this.discoveryTimer);
     clearTimeout(this.retryTimer);
     clearInterval(this.refreshTimer);
     clearInterval(this.clockTimer);
     document.removeEventListener('visibilitychange', this.onVisible);
+  }
+
+  private async discoverBackends(): Promise<void> {
+    const ac = new AbortController();
+    this.discovery = ac;
+    try {
+      const backends = await fetchBackends(ac.signal);
+      if (ac.signal.aborted) return;
+      this.backends = backends;
+      if (this.backend !== 'all' && !backends.some(({ id }) => id === this.backend)) this.setBackend('all');
+    } catch {
+      if (!ac.signal.aborted) this.discoveryTimer = setTimeout(() => void this.discoverBackends(), 5000);
+    }
+  }
+
+  setBackend(id: string): void {
+    if (id === this.backend || (id !== 'all' && !this.backends.some((backend) => backend.id === id))) return;
+    this.backend = id;
+    const u = new URL(location.href);
+    if (id === 'all') u.searchParams.delete('backend');
+    else u.searchParams.set('backend', id);
+    history.replaceState(null, '', u);
+
+    clearTimeout(this.retryTimer);
+    this.abort?.abort();
+    this.liveAbort?.abort();
+    this.info = this.cache = this.latest = null;
+    this.events = [];
+    this.histEvents = [];
+    this.pending = [];
+    this.liveTotalsBase = this.liveTotalsAt = null;
+    this.live.clear();
+    this.hist.clear();
+    this.conn = 'connecting';
+    this.everConnected = false;
+    this.retryMs = 1000;
+    this.connect();
+    void this.loadLive();
+    this.applyRange();
   }
 
   setRange(id: RangeId): void {
@@ -172,9 +229,11 @@ class Dashboard {
 
   private connect(): void {
     this.es?.close();
-    const es = new EventSource('/api/stream');
+    const scope = this.backend === 'all' ? '' : `?${new URLSearchParams({ backend: this.backend })}`;
+    const es = new EventSource(`/api/stream${scope}`);
     this.es = es;
     es.onopen = () => {
+      if (this.es !== es) return;
       this.conn = 'live';
       this.lastMessage = Date.now();
       this.retryMs = 1000;
@@ -186,33 +245,33 @@ class Dashboard {
       this.everConnected = true;
     };
     es.onerror = () => {
+      if (this.es !== es) return;
       this.conn = this.everConnected ? 'reconnecting' : 'connecting';
       if (es.readyState === EventSource.CLOSED) this.scheduleRetry();
     };
     es.onmessage = () => {
-      this.lastMessage = Date.now();
+      if (this.es === es) this.lastMessage = Date.now();
     };
-    es.addEventListener('snapshot', (e) => this.onSnapshot(parse<Snapshot>(e)));
-    es.addEventListener('sample', (e) => this.onSample(parse<Sample>(e)));
-    es.addEventListener('amend', (e) => {
-      this.lastMessage = Date.now();
+    const listen = <T>(name: string, handle: (value: T | null) => void): void => {
+      es.addEventListener(name, (e) => {
+        if (this.es !== es) return;
+        this.lastMessage = Date.now();
+        handle(parse<T>(e));
+      });
+    };
+    listen<Snapshot>('snapshot', (s) => this.onSnapshot(s));
+    listen<Sample>('sample', (s) => this.onSample(s));
+    listen<Amend>('amend', (v) => {
       // The Collector amended a past Sample: redraw the chart with the estimate.
-      const v = parse<Amend>(e);
       if (v && this.live.amend(v)) this.scheduleDraw();
     });
-    es.addEventListener('info', (e) => {
-      this.lastMessage = Date.now();
-      const v = parse<Info>(e);
-      if (v) this.info = v;
+    listen<Info>('info', (v) => {
+      this.info = v;
     });
-    es.addEventListener('cache', (e) => {
-      this.lastMessage = Date.now();
-      const v = parse<CacheInfo>(e);
-      if (v) this.cache = v;
+    listen<CacheInfo>('cache', (v) => {
+      this.cache = v;
     });
-    es.addEventListener('event', (e) => {
-      this.lastMessage = Date.now();
-      const v = parse<HEvent>(e);
+    listen<HEvent>('event', (v) => {
       if (v) this.addEvents([v]);
     });
   }
@@ -237,6 +296,7 @@ class Dashboard {
     this.cache = s.cache;
     this.events = [...s.events].sort((a, b) => a.t - b.t);
     if (s.latest) this.onSample(s.latest);
+    this.scheduleDraw();
   }
 
   private onSample(x: Sample | null): void {
@@ -270,7 +330,7 @@ class Dashboard {
     this.liveLoading = true;
     const to = Date.now();
     try {
-      const s = await fetchSeries(to - LIVE_MS, to, 1000, ac.signal);
+      const s = await fetchSeries(this.backend, to - LIVE_MS, to, 1000, ac.signal);
       if (ac.signal.aborted) return;
       this.live.load(s);
       this.liveTotalsBase = s.totals_in_range;
@@ -312,8 +372,8 @@ class Dashboard {
     const from = to - def.ms;
     try {
       const [s, ev] = await Promise.all([
-        fetchSeries(from, to, undefined, ac.signal),
-        fetchEvents(from, to, ac.signal),
+        fetchSeries(this.backend, from, to, undefined, ac.signal),
+        fetchEvents(this.backend, from, to, ac.signal),
       ]);
       if (ac.signal.aborted || this.range !== def.id) return;
       this.hist.load(s as Series);
@@ -381,6 +441,7 @@ class Dashboard {
     const outage = buf.runs('down');
     let open: number | null = null;
     for (const e of events) {
+      if (e.backend) continue; // Aggregate outages are shown by the combined Samples.
       if (e.kind === 'outage_start') open = e.t;
       else if (e.kind === 'outage_end') {
         outage.push({ from: open ?? this.xFrom, to: e.t });

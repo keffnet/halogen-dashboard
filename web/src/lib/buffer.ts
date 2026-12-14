@@ -86,7 +86,7 @@ export class TimeBuffer {
     this.gapBefore(x.t);
     this.t.push(x.t);
     this.status.push(x.status);
-    const reservedUse = x.kv_reserved !== null && kvPool ? x.kv_reserved / kvPool : null;
+    const reservedUse = x.kv_reserved_use ?? (x.kv_reserved !== null && kvPool ? x.kv_reserved / kvPool : null);
     const [liveUse, cacheUse] = TimeBuffer.splitKv(x.kv_use, reservedUse);
     const row: Record<SeriesField, number | null> = {
       busy_slots: x.busy_slots,

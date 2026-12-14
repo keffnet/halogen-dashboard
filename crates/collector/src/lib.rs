@@ -1,3 +1,4 @@
+mod aggregate;
 pub mod collector;
 pub mod metrics;
 pub mod rates;

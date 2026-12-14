@@ -13,6 +13,9 @@ struct Args {
     /// Halogen API key, sent as a Bearer token. Needed when Halogen requires a key.
     #[arg(long, env = "HALOGEN_API_KEY", hide_env_values = true)]
     halogen_api_key: Option<String>,
+    /// JSON array of backends with name, url, optional id and optional api_key.
+    #[arg(long, env = "HALOGEN_BACKENDS", hide_env_values = true)]
+    halogen_backends: Option<String>,
     #[arg(long, env = "HALOGEN_DASHBOARD_LISTEN", default_value = "0.0.0.0:8790")]
     listen: SocketAddr,
     #[arg(
@@ -53,8 +56,22 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let app = halogen_dashboard::collector::App::new(&args.db)?;
+    let backends = args.halogen_backends.as_deref().filter(|s| !s.trim().is_empty())
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("Invalid HALOGEN_BACKENDS JSON at line {}, column {}: expected an array of objects with name, url, optional id and optional api_key", e.line(), e.column()))?;
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    tracing::info!(listen=%args.listen,halogen_url=%args.halogen_url,"Collector started");
-    halogen_dashboard::collector::serve(listener, app, &args.halogen_url, args.halogen_api_key.as_deref()).await
+    if let Some(backends) = backends {
+        tracing::info!(listen=%args.listen, "Collector listening");
+        return halogen_dashboard::collector::serve_backends(listener, &args.db, backends).await;
+    }
+    let app = halogen_dashboard::collector::App::new(&args.db)?;
+    tracing::info!(listen=%args.listen,"Collector started");
+    halogen_dashboard::collector::serve(
+        listener,
+        app,
+        &args.halogen_url,
+        args.halogen_api_key.as_deref(),
+    )
+    .await
 }

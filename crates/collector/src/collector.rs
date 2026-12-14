@@ -1,10 +1,11 @@
 use crate::{
+    aggregate,
     metrics::parse,
-    rates::CounterTracker,
+    rates::{CounterTracker, Frame, cache_totals, totals},
     storage::Store,
     types::{Event, Info, Snapshot, Status, now_ms},
 };
-use anyhow::Result;
+use anyhow::{Result, bail, ensure};
 use axum::{
     Json, Router,
     extract::{Query, State},
@@ -189,7 +190,7 @@ impl App {
         }
         Ok(())
     }
-    fn scrape_health(&self, url: &str, health: Option<Value>, model: Option<String>) {
+    fn scrape_health(&self, health: Option<Value>, model: Option<String>) {
         let mut i = self.inner.lock().unwrap();
         let Some(h) = health else {
             i.health_status = Status::Degraded;
@@ -204,7 +205,6 @@ impl App {
         };
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let info = Info {
-            halogen_url: url.into(),
             model: h["model"]
                 .as_str()
                 .map(str::to_owned)
@@ -268,15 +268,7 @@ impl App {
         self.send("cache", &cache);
     }
     pub fn router(&self) -> Router {
-        Router::new()
-            .route("/api/snapshot", get(snapshot))
-            .route("/api/series", get(series))
-            .route("/api/events", get(events))
-            .route("/api/stream", get(stream))
-            .route("/metrics", get(metrics))
-            .route("/healthz", get(|| async { "ok" }))
-            .fallback(spa)
-            .with_state(self.clone())
+        Dashboard::single(self.clone()).router()
     }
     pub fn start(&self, url: &str) -> Result<Vec<JoinHandle<()>>> {
         self.start_with_key(url, None)
@@ -337,7 +329,7 @@ impl App {
                             {
                                 model = v["data"][0]["id"].as_str().map(str::to_owned);
                             }
-                            app.scrape_health(&url, health, model.clone());
+                            app.scrape_health(health, model.clone());
                         }
                         _ => {
                             if let Ok(r) = response
@@ -364,9 +356,21 @@ impl App {
     }
 }
 
-pub async fn serve(listener: TcpListener, app: App, url: &str, api_key: Option<&str>) -> Result<()> {
-    let tasks = app.start_with_key(url, api_key)?;
-    let result = axum::serve(listener, app.router())
+pub async fn serve(
+    listener: TcpListener,
+    app: App,
+    url: &str,
+    api_key: Option<&str>,
+) -> Result<()> {
+    serve_router(listener, app.router(), app.start_with_key(url, api_key)?).await
+}
+
+async fn serve_router(
+    listener: TcpListener,
+    router: Router,
+    tasks: Vec<JoinHandle<()>>,
+) -> Result<()> {
+    let result = axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
@@ -378,112 +382,534 @@ pub async fn serve(listener: TcpListener, app: App, url: &str, api_key: Option<&
     Ok(())
 }
 
-async fn snapshot(State(app): State<App>) -> Json<Snapshot> {
-    Json(app.inner.lock().unwrap().snapshot.clone())
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendConfig {
+    pub name: String,
+    pub id: Option<String>,
+    pub url: String,
+    pub api_key: Option<String>,
 }
+
+struct Backend {
+    id: String,
+    name: String,
+    app: App,
+}
+
+#[derive(Clone)]
+struct Dashboard(Arc<[Backend]>);
+
+impl Dashboard {
+    fn single(app: App) -> Self {
+        Self(Arc::new([Backend {
+            id: "default".into(),
+            name: "Halogen".into(),
+            app,
+        }]))
+    }
+
+    fn router(&self) -> Router {
+        Router::new()
+            .route("/api/backends", get(backends))
+            .route("/api/snapshot", get(snapshot))
+            .route("/api/series", get(series))
+            .route("/api/events", get(events))
+            .route("/api/stream", get(stream))
+            .route("/metrics", get(metrics))
+            .route("/healthz", get(|| async { "ok" }))
+            .fallback(spa)
+            .with_state(self.clone())
+    }
+
+    fn select(&self, id: Option<&str>) -> Result<&[Backend]> {
+        match id {
+            None | Some("all") => Ok(&self.0),
+            Some(id) => self
+                .0
+                .iter()
+                .find(|backend| backend.id == id)
+                .map(std::slice::from_ref)
+                .ok_or_else(|| anyhow::anyhow!("Unknown backend '{id}'")),
+        }
+    }
+}
+
+pub async fn serve_backends(
+    listener: TcpListener,
+    db: &Path,
+    mut configs: Vec<BackendConfig>,
+) -> Result<()> {
+    ensure!(
+        !configs.is_empty(),
+        "HALOGEN_BACKENDS must contain at least one backend"
+    );
+    let mut ids = std::collections::BTreeSet::new();
+    let mut urls = std::collections::BTreeSet::new();
+    let mut names = std::collections::BTreeSet::new();
+    for config in &mut configs {
+        config.name = config.name.trim().into();
+        ensure!(
+            !config.name.is_empty()
+                && config.name.chars().count() <= 64
+                && !config.name.chars().any(char::is_control),
+            "Backend names must contain 1 to 64 printable characters"
+        );
+        let id = config.id.get_or_insert_with(|| config.name.clone());
+        ensure!(
+            !id.is_empty()
+                && id.len() <= 64
+                && id != "all"
+                && id.bytes().all(|c| c.is_ascii_lowercase()
+                    || c.is_ascii_digit()
+                    || c == b'-'
+                    || c == b'_'),
+            "Invalid backend ID '{id}': use up to 64 lowercase letters, digits, hyphens or underscores; 'all' is reserved"
+        );
+        ensure!(ids.insert(id.clone()), "Duplicate backend ID '{id}'");
+        ensure!(
+            names.insert(config.name.clone()),
+            "Duplicate backend name '{}': choose distinct display names",
+            config.name
+        );
+        let url = reqwest::Url::parse(config.url.trim())
+            .map_err(|_| anyhow::anyhow!("Invalid URL for backend '{id}'"))?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "Backend '{id}' requires an HTTP(S) base URL without credentials, query or fragment"
+        );
+        config.url = url.as_str().trim_end_matches('/').into();
+        ensure!(
+            urls.insert(config.url.clone()),
+            "Duplicate URL for backend '{id}'"
+        );
+    }
+    let backends = configs
+        .iter()
+        .map(|config| {
+            let id = config.id.as_deref().expect("backend ID was validated");
+            let mut path = db.to_owned();
+            if id != "default" && db != Path::new(":memory:") {
+                path.as_mut_os_string().push(format!(".{id}.sqlite"));
+            }
+            Ok(Backend {
+                id: id.into(),
+                name: config.name.clone(),
+                app: App::new(path)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut tasks = Vec::new();
+    for (backend, config) in backends.iter().zip(&configs) {
+        match backend
+            .app
+            .start_with_key(&config.url, config.api_key.as_deref())
+        {
+            Ok(handles) => tasks.extend(handles),
+            Err(error) => {
+                for task in tasks {
+                    task.abort();
+                }
+                bail!("Cannot start backend '{}': {error}", backend.id);
+            }
+        }
+    }
+    serve_router(listener, Dashboard(backends.into()).router(), tasks).await
+}
+
+#[derive(Deserialize)]
+struct Scope {
+    backend: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct Range {
     from: i64,
     to: i64,
     step: Option<i64>,
+    backend: Option<String>,
 }
-type ApiResult = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
-fn api_error(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
+
+type ApiError = (StatusCode, Json<Value>);
+type ApiResult = std::result::Result<Json<Value>, ApiError>;
+
+fn api_error(e: impl std::fmt::Display) -> ApiError {
     (
         StatusCode::BAD_REQUEST,
         Json(json!({"error":e.to_string()})),
     )
 }
-async fn series(State(app): State<App>, Query(q): Query<Range>) -> ApiResult {
+
+async fn backends(State(dash): State<Dashboard>) -> Json<Value> {
+    Json(json!(
+        dash.0
+            .iter()
+            .map(|b| json!({"id": b.id, "name": b.name}))
+            .collect::<Vec<_>>()
+    ))
+}
+
+fn sorted_events(mut events: Vec<Event>) -> Vec<Event> {
+    events.sort_by_key(|event| event.t);
+    events
+}
+
+fn scoped_events(events: impl IntoIterator<Item = Event>, id: &str) -> impl Iterator<Item = Event> {
+    events.into_iter().map(|mut event| {
+        event.backend = Some(id.to_owned());
+        event
+    })
+}
+
+fn read_snapshot(backends: &[Backend]) -> Snapshot {
+    if let [backend] = backends {
+        return backend.app.inner.lock().unwrap().snapshot.clone();
+    }
+    let mut live = aggregate::Live::default();
+    let mut caches = Vec::new();
+    let mut events = Vec::new();
+    let mut info = Info::default();
+    let mut has_info = false;
+    for backend in backends {
+        let i = backend.app.inner.lock().unwrap();
+        events.extend(scoped_events(
+            i.snapshot.events.iter().cloned(),
+            &backend.id,
+        ));
+        let Some(sample) = &i.snapshot.latest else {
+            continue;
+        };
+        let fallback = Frame {
+            sample: sample.clone(),
+            ..Default::default()
+        };
+        let frame = i
+            .tracker
+            .latest_frame()
+            .filter(|f| f.sample.t == sample.t)
+            .unwrap_or(&fallback);
+        // Keep lifetime totals stable when a backend drops out of the live view.
+        let totals = i.last_scrape_ok.map(|_| {
+            let mut total = totals(&i.tracker.adjusted);
+            cache_totals(&mut total, &i.tracker.cache_adjusted);
+            total
+        });
+        live.add(frame, totals);
+        if sample.status != Status::Down {
+            if let Some(meta) = &i.snapshot.info {
+                has_info = true;
+                info.slots += meta.slots;
+                info.kv_pool += meta.kv_pool;
+                info.last_scrape_ok = info.last_scrape_ok.max(meta.last_scrape_ok);
+            }
+            if let Some(cache) = &i.snapshot.cache {
+                caches.push((cache.clone(), i.snapshot.info.clone()));
+            }
+        }
+    }
+    let cache = aggregate::cache(caches.iter().map(|(cache, info)| (cache, info.as_ref())));
+    let mut events = sorted_events(events);
+    events.reverse();
+    events.truncate(100);
+    Snapshot {
+        info: has_info.then_some(info),
+        cache,
+        latest: live.sample(backends.len()),
+        events,
+    }
+}
+
+async fn snapshot(
+    State(dash): State<Dashboard>,
+    Query(q): Query<Scope>,
+) -> Result<Json<Snapshot>, ApiError> {
+    Ok(Json(read_snapshot(
+        dash.select(q.backend.as_deref()).map_err(api_error)?,
+    )))
+}
+
+async fn series(State(dash): State<Dashboard>, Query(q): Query<Range>) -> ApiResult {
     tokio::task::spawn_blocking(move || {
-        app.inner
-            .lock()
-            .unwrap()
-            .store
-            .series(q.from, q.to, q.step, now_ms())
+        let backends = dash.select(q.backend.as_deref()).map_err(api_error)?;
+        let now = now_ms();
+        if let [backend] = backends {
+            return backend
+                .app
+                .series(q.from, q.to, q.step, now)
+                .map(Json)
+                .map_err(api_error);
+        }
+        let inputs = backends.iter().map(|backend| {
+            backend
+                .app
+                .inner
+                .lock()
+                .unwrap()
+                .store
+                .series_data(q.from, q.to, q.step, now)
+        });
+        aggregate::series(inputs, backends.len())
+            .map(|s| Json(s.into_json()))
+            .map_err(api_error)
     })
     .await
     .map_err(api_error)?
-    .map(Json)
-    .map_err(api_error)
 }
-async fn events(State(app): State<App>, Query(q): Query<Range>) -> ApiResult {
+
+async fn events(State(dash): State<Dashboard>, Query(q): Query<Range>) -> ApiResult {
     if q.to < q.from {
         return Err(api_error("from must not be after to"));
     }
-    let events = app
-        .inner
-        .lock()
-        .unwrap()
-        .store
-        .events(q.from, q.to, false)
-        .map_err(api_error)?;
-    Ok(Json(json!(events)))
+    tokio::task::spawn_blocking(move || {
+        let backends = dash.select(q.backend.as_deref()).map_err(api_error)?;
+        let mut events = Vec::new();
+        for backend in backends {
+            let list = backend
+                .app
+                .inner
+                .lock()
+                .unwrap()
+                .store
+                .events(q.from, q.to, false)
+                .map_err(api_error)?;
+            if backends.len() == 1 {
+                return Ok(Json(json!(list)));
+            }
+            events.extend(scoped_events(list, &backend.id));
+        }
+        Ok(Json(json!(sorted_events(events))))
+    })
+    .await
+    .map_err(api_error)?
 }
 async fn stream(
-    State(app): State<App>,
-) -> Sse<impl futures_core::Stream<Item = std::result::Result<SseEvent, Infallible>>> {
-    let mut rx = app.tx.subscribe();
-    let initial = app.inner.lock().unwrap().snapshot.clone();
+    State(dash): State<Dashboard>,
+    Query(q): Query<Scope>,
+) -> Result<Sse<impl futures_core::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
+    dash.select(q.backend.as_deref()).map_err(api_error)?;
     let stream = async_stream::stream! {
-        let period=Duration::from_secs(15);
-        let mut keepalive=tokio::time::interval_at(tokio::time::Instant::now()+period,period);
-        yield Ok(SseEvent::default().event("snapshot").json_data(initial).unwrap());
-        loop {tokio::select! {
-            _=keepalive.tick()=>yield Ok(SseEvent::default().comment("keepalive")),
-            message=rx.recv()=>match message {
-            Ok((kind,value))=>yield Ok(SseEvent::default().event(kind).json_data(value).unwrap()),
-            Err(broadcast::error::RecvError::Lagged(_))=>{let snapshot=app.inner.lock().unwrap().snapshot.clone();yield Ok(SseEvent::default().event("snapshot").json_data(snapshot).unwrap());},
-            Err(broadcast::error::RecvError::Closed)=>break,
-        }}}
-    };
-    Sse::new(stream)
-}
-async fn metrics(State(app): State<App>) -> impl IntoResponse {
-    let i = app.inner.lock().unwrap();
-    let mut text = String::new();
-    for (n, v) in crate::rates::COUNTERS.iter().zip(i.tracker.adjusted) {
-        text.push_str(&format!("# TYPE {n} counter\n{n} {v}\n"));
-    }
-    let mut gauge_families = std::collections::BTreeSet::new();
-    for (n, v) in &i.gauges {
-        if !crate::rates::COUNTERS.contains(&n.as_str()) {
-            // TYPE identifies a metric family, not a labelled sample. Keep the
-            // full key on sample lines and declare each family only once.
-            let family = n.split_once('{').map_or(n.as_str(), |(name, _)| name);
-            if gauge_families.insert(family) {
-                text.push_str(&format!("# TYPE {family} gauge\n"));
+        let backends = dash.select(q.backend.as_deref()).unwrap();
+        if let [backend] = backends {
+            let mut rx = backend.app.tx.subscribe();
+            let period = Duration::from_secs(15);
+            let mut keepalive = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            yield Ok(SseEvent::default().event("snapshot").json_data(read_snapshot(backends)).unwrap());
+            loop {
+                tokio::select! {
+                    _ = keepalive.tick() => yield Ok(SseEvent::default().comment("keepalive")),
+                    message = rx.recv() => match message {
+                        Ok((kind, value)) => yield Ok(SseEvent::default().event(kind).json_data(value).unwrap()),
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            yield Ok(SseEvent::default().event("snapshot").json_data(read_snapshot(backends)).unwrap());
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
             }
-            text.push_str(&format!("{n} {v}\n"));
+        } else {
+            let period = Duration::from_secs(1);
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut previous = read_snapshot(backends);
+            yield Ok(SseEvent::default().event("snapshot").json_data(&previous).unwrap());
+            loop {
+                tick.tick().await;
+                let current = read_snapshot(backends);
+                if current.events != previous.events {
+                    yield Ok(SseEvent::default().event("snapshot").json_data(&current).unwrap());
+                } else {
+                    if current.info != previous.info {
+                        yield Ok(SseEvent::default().event("info").json_data(&current.info).unwrap());
+                    }
+                    if current.cache != previous.cache {
+                        yield Ok(SseEvent::default().event("cache").json_data(&current.cache).unwrap());
+                    }
+                    yield Ok(SseEvent::default().event("sample").json_data(&current.latest).unwrap());
+                }
+                previous = current;
+            }
         }
+    };
+    Ok(Sse::new(stream))
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scopes_sum_generation_speed_and_keep_independent_history() {
+        let start = (now_ms().div_euclid(60_000) - 2) * 60_000;
+        let a = App::new(":memory:").unwrap();
+        let b = App::new(":memory:").unwrap();
+        let health = json!({"model": "test-model", "engine": {"responds": true}});
+        a.scrape_health(Some(health.clone()), None);
+        b.scrape_health(Some(health), None);
+        let metrics = |slots, pool, used, requests, tokens, seconds| {
+            format!(
+                "llamacpp:requests_processing {slots}\nhalogen:kv_pool_positions {pool}\nllamacpp:kv_cache_usage_ratio {used}\n\
+             halogen:requests_total {requests}\nllamacpp:tokens_predicted_total {tokens}\nllamacpp:tokens_predicted_seconds_total {seconds}"
+            )
+        };
+        a.scrape_metrics(start, Some(&metrics(1, 100, 0.8, 0, 0, 0)))
+            .unwrap();
+        b.scrape_metrics(start, Some(&metrics(2, 300, 0.4, 0, 0, 0)))
+            .unwrap();
+        a.scrape_metrics(start + 30_000, Some(&metrics(1, 100, 0.8, 1, 100, 1)))
+            .unwrap();
+        b.scrape_metrics(start + 30_000, Some(&metrics(2, 300, 0.4, 3, 300, 6)))
+            .unwrap();
+
+        let dashboard = Dashboard(Arc::new([
+            Backend {
+                id: "east".into(),
+                name: "Halogen East".into(),
+                app: a.clone(),
+            },
+            Backend {
+                id: "west".into(),
+                name: "Halogen West".into(),
+                app: b.clone(),
+            },
+        ]));
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let server =
+            tokio::spawn(async move { axum::serve(socket, dashboard.router()).await.unwrap() });
+        let client = reqwest::Client::new();
+        let get = |path: &str| {
+            let request = client.get(format!("{url}{path}"));
+            async move {
+                request
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert_eq!(
+            get("/api/backends").await,
+            json!([
+                {"id": "east", "name": "Halogen East"}, {"id": "west", "name": "Halogen West"}
+            ])
+        );
+        let combined = get("/api/snapshot").await;
+        assert_eq!(combined["latest"]["busy_slots"], 3.0);
+        assert_eq!(combined["latest"]["gen_speed"], 150.0);
+        assert_eq!(combined["latest"]["mean_service_time"], 1.75);
+        assert_eq!(combined["latest"]["kv_use"], 0.5);
+        assert_eq!(combined["latest"]["totals"]["requests"], 4.0);
+        let east = get("/api/snapshot?backend=east").await;
+        assert_eq!(east["latest"]["gen_speed"], 100.0);
+        let west = get("/api/snapshot?backend=west").await;
+        assert_eq!(west["latest"]["gen_speed"], 50.0);
+        assert_eq!(east["info"]["model"], "test-model");
+        assert!(east["info"].get("halogen_url").is_none());
+
+        for (step, index) in [(1000, 30), (60_000, 0)] {
+            let q = format!("from={start}&to={}&step={step}", start + 30_000);
+            let all = get(&format!("/api/series?{q}&backend=all")).await;
+            assert_eq!(all["gen_speed"][index], 150.0);
+            assert_eq!(all["totals_in_range"]["requests"], 4.0);
+            let east = get(&format!("/api/series?{q}&backend=east")).await;
+            assert_eq!(east["totals_in_range"]["requests"], 1.0);
+        }
+
+        b.scrape_metrics(start + 31_000, None).unwrap();
+        let partial = get("/api/snapshot").await;
+        assert_eq!(partial["latest"]["status"], "degraded");
+        assert_eq!(partial["latest"]["busy_slots"], 1.0);
+        assert_eq!(partial["latest"]["gen_speed"], 100.0);
+        assert_eq!(partial["latest"]["totals"]["requests"], 4.0);
+        assert_eq!(partial["events"][0]["backend"], "west");
+
+        a.scrape_metrics(start + 31_000, None).unwrap();
+        assert_eq!(get("/api/snapshot").await["latest"]["status"], "down");
+        assert_eq!(
+            client
+                .get(format!("{url}/api/snapshot?backend=missing"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        server.abort();
     }
-    let current = i
-        .snapshot
-        .latest
-        .as_ref()
-        .map(|s| s.status)
-        .unwrap_or(Status::Down);
-    for (name, status) in [
-        ("up", Status::Up),
-        ("degraded", Status::Degraded),
-        ("down", Status::Down),
-    ] {
-        text.push_str(&format!(
-            "halogen_dashboard_status{{status=\"{name}\"}} {}\n",
-            u8::from(status == current)
-        ));
+}
+async fn metrics(
+    State(dash): State<Dashboard>,
+    Query(q): Query<Scope>,
+) -> Result<impl IntoResponse, ApiError> {
+    let backends = dash.select(q.backend.as_deref()).map_err(api_error)?;
+    let mut families = std::collections::BTreeMap::<String, String>::new();
+    for backend in backends {
+        let i = backend.app.inner.lock().unwrap();
+        let mut metric = |name: &str, kind: &str, value: f64| {
+            let (family, labels) = name.split_once('{').map_or((name, ""), |(family, labels)| {
+                (family, labels.trim_end_matches('}'))
+            });
+            let entry = families
+                .entry(family.into())
+                .or_insert_with(|| format!("# TYPE {family} {kind}\n"));
+            if dash.0.len() == 1 {
+                entry.push_str(&format!("{name} {value}\n"));
+            } else {
+                let separator = if labels.is_empty() { "" } else { "," };
+                entry.push_str(&format!(
+                    "{family}{{{labels}{separator}halogen_backend=\"{}\"}} {value}\n",
+                    backend.id
+                ));
+            }
+        };
+        for (name, value) in crate::rates::COUNTERS.into_iter().zip(i.tracker.adjusted) {
+            metric(name, "counter", value);
+        }
+        for (name, value) in &i.gauges {
+            if !crate::rates::COUNTERS.contains(&name.as_str()) {
+                metric(name, "gauge", *value);
+            }
+        }
+        let current = i
+            .snapshot
+            .latest
+            .as_ref()
+            .map_or(Status::Down, |s| s.status);
+        for (name, status) in [
+            ("up", Status::Up),
+            ("degraded", Status::Degraded),
+            ("down", Status::Down),
+        ] {
+            metric(
+                &format!("halogen_dashboard_status{{status=\"{name}\"}}"),
+                "gauge",
+                f64::from(status == current),
+            );
+        }
+        metric(
+            "halogen_dashboard_restarts_total",
+            "counter",
+            i.tracker.restarts as f64,
+        );
     }
-    text.push_str(&format!(
-        "halogen_dashboard_restarts_total {}\n",
-        i.tracker.restarts
-    ));
-    (
+    Ok((
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        text,
-    )
+        families.into_values().collect::<String>(),
+    ))
 }
 async fn spa(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');

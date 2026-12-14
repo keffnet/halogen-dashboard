@@ -7,7 +7,9 @@
 
   const info = $derived(dash.info);
   const status = $derived(dash.latest?.status ?? null);
-  const reason = $derived(statusReason(status, info));
+  const reason = $derived(dash.isAggregate
+    ? status === 'degraded' ? 'Some backends are unavailable or degraded' : status === 'down' ? 'No backends reporting metrics' : ''
+    : statusReason(status, info));
   const version = $derived.by(() => {
     if (!info) return DASH;
     return info.version_api === info.version_engine
@@ -21,14 +23,6 @@
   const connLabel = $derived(
     dash.conn === 'live' ? 'Live' : dash.conn === 'reconnecting' ? 'Reconnecting' : 'Connecting',
   );
-  const host = $derived.by(() => {
-    if (!info?.halogen_url) return DASH;
-    try {
-      return new URL(info.halogen_url).host;
-    } catch {
-      return info.halogen_url;
-    }
-  });
 
   const themes: { id: ThemePref; label: string }[] = [
     { id: 'system', label: 'System theme' },
@@ -47,6 +41,17 @@
 <header class="bar">
   <div class="id">
     <h1 class="brand" translate="no">Halogen</h1>
+    {#if dash.backends.length > 1}
+      <select class="backend" aria-label="Backend" value={dash.backend}
+        onchange={(e) => dash.setBackend(e.currentTarget.value)}>
+        <option value="all">All backends</option>
+        {#each dash.backends as backend (backend.id)}
+          <option value={backend.id}>{backend.name}</option>
+        {/each}
+      </select>
+    {:else if dash.backends[0] && dash.backends[0].name !== 'Halogen'}
+      <span class="backend-name">{dash.backends[0].name}</span>
+    {/if}
     <div class="status s-{status ?? 'none'}" role="status">
       <span class="pill"><span class="dot" aria-hidden="true"></span>{status ? STATUS_LABEL[status] : 'No data'}</span>
       <span class="reason">{reason}</span>
@@ -54,22 +59,25 @@
   </div>
 
   <dl class="meta">
-    <div class="m-model">
-      <dt>Model</dt>
-      <dd title={info?.model} translate="no">{info?.model ?? DASH}</dd>
-    </div>
-    <div>
-      <dt>Version</dt>
-      <dd>{version}</dd>
-    </div>
-    <div>
-      <dt>Uptime</dt>
-      <dd class="num">{uptime}</dd>
-    </div>
-    <div class="m-url">
-      <dt>Halogen URL</dt>
-      <dd title={info?.halogen_url} translate="no">{host}</dd>
-    </div>
+    {#if dash.isAggregate}
+      <div>
+        <dt>Backends</dt>
+        <dd class="num">{dash.backends.length}</dd>
+      </div>
+    {:else}
+      <div class="m-model">
+        <dt>Model</dt>
+        <dd title={info?.model} translate="no">{info?.model ?? DASH}</dd>
+      </div>
+      <div>
+        <dt>Version</dt>
+        <dd>{version}</dd>
+      </div>
+      <div>
+        <dt>Uptime</dt>
+        <dd class="num">{uptime}</dd>
+      </div>
+    {/if}
     <div>
       <dt>Last Scrape</dt>
       <dd class="num">{scrapeAge}</dd>
@@ -153,6 +161,26 @@
     letter-spacing: -0.01em;
     color: var(--accent);
   }
+  .backend {
+    max-width: 16ch;
+    min-height: 34px;
+    padding: 0 var(--sp-2);
+    border: 1px solid var(--line);
+    border-radius: var(--r-ctl);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-sm);
+  }
+  .backend:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  .backend-name {
+    font-size: var(--fs-sm);
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
   .status {
     display: flex;
     align-items: center;
@@ -224,9 +252,6 @@
   }
   .m-model dd {
     max-width: 26ch;
-  }
-  .m-url dd {
-    max-width: 24ch;
   }
 
   .controls {

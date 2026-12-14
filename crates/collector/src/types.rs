@@ -34,6 +34,22 @@ pub struct Totals {
 }
 
 impl Totals {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.requests += other.requests;
+        self.prompt_tokens += other.prompt_tokens;
+        self.predicted_tokens += other.predicted_tokens;
+        self.cached_tokens += other.cached_tokens;
+        self.draft_tokens += other.draft_tokens;
+        self.draft_accepted += other.draft_accepted;
+        self.structured_requests += other.structured_requests;
+        self.cache_hits += other.cache_hits;
+        self.cache_misses += other.cache_misses;
+        self.cache_evicted += other.cache_evicted;
+        self.cache_rewrites += other.cache_rewrites;
+        self.cache_disk_hits += other.cache_disk_hits;
+        self.cache_disk_cut_backs += other.cache_disk_cut_backs;
+    }
+
     pub fn cache_counters(self) -> [f64; 6] {
         [
             self.cache_hits,
@@ -55,6 +71,8 @@ pub struct Sample {
     pub kv_used: Option<f64>,
     pub kv_reserved: Option<f64>,
     pub kv_use: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_reserved_use: Option<f64>,
     pub gen_speed: Option<f64>,
     pub throughput: Option<f64>,
     pub prefill_speed: Option<f64>,
@@ -79,7 +97,7 @@ pub struct Sample {
     pub totals: Option<Totals>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub t: i64,
     pub kind: String,
@@ -89,6 +107,8 @@ pub struct Event {
     pub to: Option<Status>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
 }
 
 impl Event {
@@ -99,13 +119,13 @@ impl Event {
             from: None,
             to: None,
             detail: None,
+            backend: None,
         }
     }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Info {
-    pub halogen_url: String,
     pub model: String,
     pub version_api: String,
     pub version_engine: String,

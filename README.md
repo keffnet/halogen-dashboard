@@ -1,6 +1,6 @@
 # Halogen Dashboard
 
-A live dashboard for the Halogen LLM inference server. One Rust process (the Collector) reads Halogen each second, keeps the history in SQLite and sends live data to the web page.
+A live dashboard for one or more Halogen LLM inference servers. One Rust process (the Collector) reads each backend every second, keeps its history in SQLite and sends live data to the web page.
 
 ![Live view, dark theme](docs/screenshots/live-dark.png)
 
@@ -22,6 +22,7 @@ The screenshots show simulated data from `fake-halogen`.
 - Prompt-cache hit rate, Draft acceptance, Requests/min and Mean service time.
 - Prompt cache, KV pool and NPU details, and an event log.
 - Time ranges: Live 5 min, 15 min, 1 h, 6 h, 24 h, 7 d and 30 d. The charts show Outages as gaps and Restarts as markers.
+- With multiple backends, use the **Backend** selector to switch between **All backends** and an individual backend. Each view supports live and historical stats.
 - Dark and light themes. The default theme follows the system setting.
 - Arrange: move, resize and hide the charts and panels (drag or arrow buttons). The layout is saved in the browser; Reset to default restores it.
 
@@ -39,7 +40,7 @@ Halogen resets two throughput gauges each time a client reads `/metrics`. Thus t
    cp .env.example .env
    ```
 
-2. Set `HALOGEN_URL` in `.env`. Compose does not start if `HALOGEN_URL` is empty.
+2. Set `HALOGEN_URL` for a single server or `HALOGEN_BACKENDS` for multiple servers in `.env`.
 3. Start the dashboard:
 
    ```sh
@@ -54,8 +55,9 @@ The data is in the `halogen-dashboard-data` volume.
 
 | Variable | Default | Use |
 | --- | --- | --- |
-| `HALOGEN_URL` | none, required | Base URL of Halogen |
+| `HALOGEN_URL` | `http://192.168.50.177:8731` | Base URL for single-server mode |
 | `HALOGEN_API_KEY` | none | Halogen API key, sent as a Bearer token. Set it when Halogen requires a key |
+| `HALOGEN_BACKENDS` | none | JSON array of named backends. Takes precedence over the single-server settings |
 | `HALOGEN_DASHBOARD_BIND` | `127.0.0.1` | Host address for the port |
 | `HALOGEN_DASHBOARD_PORT` | `8790` | Host port |
 | `RUST_LOG` | `info` | Log level |
@@ -63,6 +65,20 @@ The data is in the `halogen-dashboard-data` volume.
 | `FAKE_HALOGEN_SEED` | `1` | Simulator random seed |
 | `FAKE_HALOGEN_SPEED` | `1.0` | Simulator load multiplier |
 | `FAKE_HALOGEN_CHAOS` | `false` | Simulator: add Outages, Restarts and Degraded periods |
+
+### Configure multiple backends
+
+Set `HALOGEN_BACKENDS` in `.env`, or pass the same JSON to `--halogen-backends` when running the Collector directly.
+
+```sh
+HALOGEN_BACKENDS='[{"name":"halogen1","id":"default","url":"http://halogen1:8731"},{"name":"halogen2","url":"http://halogen2:8731"}]'
+```
+
+Each backend has a public display `name`, a private `url`, and an optional `api_key` for authenticated Halogen servers. The dashboard and its API expose display names and IDs. The Collector uses URLs and keys to scrape the backends.
+
+The optional `id` defaults to `name` and controls the history file and dashboard links. Use lowercase letters, digits, hyphens, or underscores for IDs. `all` is reserved. For display names with spaces or capital letters, set a separate ID. Keep IDs stable when renaming a backend. To carry existing single-server history forward, set `"id":"default"` on that same server. Additional SQLite files live alongside the configured database in the same volume.
+
+The combined view sums counts, throughput, and Generation speed across reporting backends. Prefill speed and ratios are weighted by the work or capacity behind them. Events show the originating backend. If one server goes down, the view reports degraded status and continues to show metrics from the available backends. Select a backend to view its model, version, uptime, and NPU details.
 
 ### Try it with the simulator
 

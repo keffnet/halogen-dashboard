@@ -15,7 +15,8 @@
   // on the whole cache: the startup log says "N entries ... 111 MiB each". The cache is full
   // at max_entries of them.
   const capBytes = $derived(
-    info && c?.max_entries ? info.prompt_cache_cap_mb * 1024 * 1024 * c.max_entries : null,
+    dash.isAggregate ? c?.cap_bytes ?? null
+      : info && c?.max_entries ? info.prompt_cache_cap_mb * 1024 * 1024 * c.max_entries : null,
   );
   const pool = $derived(c?.pool ?? null);
   const poolUse = $derived(pool && pool.positions ? pool.used / pool.positions : null);
@@ -77,7 +78,7 @@
         <dt>Hits</dt><dd class="num">{int(c.hits)}</dd>
         <dt>Misses</dt><dd class="num">{int(c.misses)}</dd>
         <dt>Hit rate since start</dt><dd class="num">{pct(c.hit_rate)}</dd>
-        <dt>Token hit rate since start</dt><dd class="num">{pct(c.token_hit_rate)}</dd>
+        {#if !dash.isAggregate}<dt>Token hit rate since start</dt><dd class="num">{pct(c.token_hit_rate)}</dd>{/if}
         <dt>Evicted</dt><dd class="num">{int(c.evicted)}</dd>
         <dt>Refused</dt><dd class="num">{int(c.refused)}</dd>
         <dt>Prompt tokens saved</dt><dd class="num" title={int(c.prompt_tokens_saved)}>{compact(c.prompt_tokens_saved)}</dd>
@@ -106,7 +107,7 @@
   <article class="card panel">
     <header>
       <h2>KV pool</h2>
-      {#if info}<span class="aside num">{int(info.slots)} Slots of {compact(info.slot_ctx)} positions</span>{/if}
+      {#if info}<span class="aside num">{int(info.slots)} Slots{#if !dash.isAggregate} of {compact(info.slot_ctx)} positions{/if}</span>{/if}
     </header>
     {#if pool}
       <div class="gauge">
@@ -135,7 +136,9 @@
         <span class="npu-status" class:bad={npu.status !== 'ok'}>{npu.status === 'ok' ? 'Ok' : npu.status}</span>
       {/if}
     </header>
-    {#if npu}
+    {#if dash.isAggregate}
+      <p class="none">Select a backend to view its NPU details.</p>
+    {:else if npu}
       {#if npu.error}<p class="err">{npu.error}</p>{/if}
       <ul class="models">
         {#each npu.models as m (m)}
@@ -166,11 +169,11 @@
     {#if events.length}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <ol class="events" tabindex="0" aria-label="Events, newest first">
-        {#each events as e (e.t + e.kind + (e.to ?? ''))}
+        {#each events as e (`${e.t}-${e.backend ?? ''}-${e.kind}-${e.to ?? ''}`)}
           <li class="ev e-{evTone(e)}">
             <span class="emark" aria-hidden="true"></span>
             <div class="etext">
-              <span class="ekind">{evText(e)}</span>
+              <span class="ekind">{e.backend ? `${dash.backendName(e.backend)} · ` : ''}{evText(e)}</span>
               {#if e.detail}<span class="edetail">{e.detail}</span>{/if}
             </div>
             <time class="num" datetime={new Date(e.t).toISOString()}>

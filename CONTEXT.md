@@ -67,7 +67,7 @@ _Avoid_: overload, congestion, busy
 ### Rates
 
 **Generation speed**:
-Generated tokens per second of generation time. It shows how fast one request feels.
+Generated tokens per second of generation time. For an individual backend it shows how fast one request feels. The combined view shows the sum of the reporting backends’ Generation speeds.
 _Avoid_: tok/s, TPS, decode speed
 
 **Throughput**:

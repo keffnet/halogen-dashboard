@@ -2,6 +2,11 @@
 
 export type Status = 'up' | 'degraded' | 'down';
 
+export interface Backend {
+  id: string;
+  name: string;
+}
+
 export interface Totals {
   requests: number;
   prompt_tokens: number;
@@ -26,6 +31,7 @@ export interface Sample {
   kv_used: number | null;
   kv_reserved: number | null;
   kv_use: number | null;
+  kv_reserved_use?: number | null;
   gen_speed: number | null;
   throughput: number | null;
   prefill_speed: number | null;
@@ -66,7 +72,6 @@ export interface NpuInfo {
 }
 
 export interface Info {
-  halogen_url: string;
   model: string;
   version_api: string;
   version_engine: string;
@@ -91,8 +96,9 @@ export interface CacheInfo {
   misses: number;
   evicted: number;
   refused: number;
-  hit_rate: number;
-  token_hit_rate: number;
+  hit_rate: number | null;
+  token_hit_rate: number | null;
+  cap_bytes?: number | null;
   prompt_tokens_saved: number;
   pool: {
     positions: number;
@@ -112,6 +118,7 @@ export interface HEvent {
   from?: Status;
   to?: Status;
   detail?: string;
+  backend?: string;
 }
 
 export interface Snapshot {

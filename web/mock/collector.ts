@@ -368,7 +368,6 @@ function info(now: number) {
   if (down) lastOk = (outageAt(now)?.from ?? now) - SEC;
   const loadedCount = Math.floor(smooth(now, 2 * MIN, 21) * 3);
   return {
-    halogen_url: 'http://frame:8731',
     model: 'halogen-v2-abliterated',
     version_api: legacy ? '0.17.3' : '0.18.1',
     version_engine: legacy ? '0.17.3' : '0.18.1',
@@ -595,6 +594,7 @@ export function createMockHandler() {
     const url = new URL(req.url ?? '/', 'http://mock');
     const p = url.pathname;
     const now = Date.now();
+    if (p === '/api/backends') return json(res, [{ id: 'default', name: 'Halogen' }]);
     if (p === '/api/snapshot') return json(res, snapshot(now));
     if (p === '/api/series') {
       const to = num(url.searchParams, 'to') ?? now;

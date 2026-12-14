@@ -19,10 +19,14 @@ Each Collector flag also reads an environment variable. `docker-compose.yml` set
 | Flag | Variable | Default |
 | --- | --- | --- |
 | `--halogen-url` | `HALOGEN_URL` | `http://192.168.50.177:8731` |
+| `--halogen-api-key` | `HALOGEN_API_KEY` | none |
+| `--halogen-backends` | `HALOGEN_BACKENDS` | none |
 | `--listen` | `HALOGEN_DASHBOARD_LISTEN` | `0.0.0.0:8790` |
 | `--db` | `HALOGEN_DASHBOARD_DB` | `./data/halogen-dashboard.sqlite` |
 
 Log level: `RUST_LOG`. `fake-halogen` reads `FAKE_HALOGEN_LISTEN`, `FAKE_HALOGEN_SEED`, `FAKE_HALOGEN_SPEED` and `FAKE_HALOGEN_CHAOS`.
+
+`HALOGEN_BACKENDS` accepts a JSON array of `{ name, url, id?, api_key? }` objects and overrides the single-server settings. IDs default to the name and must be unique. URLs and API keys stay in the Collector configuration.
 
 ## Scrape schedule
 
@@ -81,6 +85,7 @@ interface Sample {
   kv_used: number | null;    // llamacpp:kv_cache_tokens
   kv_reserved: number | null;// halogen:kv_pool_reserved_tokens
   kv_use: number | null;     // llamacpp:kv_cache_usage_ratio, 0..1
+  kv_reserved_use?: number;  // capacity-weighted reserved share in the combined live view
   gen_speed: number | null;
   throughput: number | null;
   prefill_speed: number | null;
@@ -114,7 +119,6 @@ interface Totals {
 }
 
 interface Info {                 // from the last good /health and /v1/models
-  halogen_url: string;
   model: string; version_api: string; version_engine: string;
   slots: number; slot_ctx: number; kv_pool: number;
   drafter_default: string;
@@ -131,16 +135,23 @@ interface CacheInfo {            // from the last good /cache
   t: number;
   entries: number; max_entries: number; bytes: number;
   hits: number; misses: number; evicted: number; refused: number;
-  hit_rate: number; token_hit_rate: number; prompt_tokens_saved: number;
+  hit_rate: number | null; token_hit_rate: number | null; prompt_tokens_saved: number;
+  cap_bytes?: number | null; // combined prompt-cache capacity
   pool: { positions: number; used: number; busy_regions: number;
           held_regions: number; waiting_for_room: number; relocated: number };
 }
 
 type EventKind = "restart" | "outage_start" | "outage_end" | "status_change";
-interface Event { t: number; kind: EventKind; from?: Status; to?: Status; detail?: string }
+interface Event { t: number; kind: EventKind; from?: Status; to?: Status; detail?: string; backend?: string }
 ```
 
 ## Endpoints
+
+`GET /api/backends` returns the configured backends in order as `[{ id: string, name: string }]`.
+
+The snapshot, series, events and stream endpoints accept an optional `backend` query parameter. Omit it or use `backend=all` for the combined view, or specify a backend ID for its individual view. An unknown ID returns `400`. With one configured backend, the default view returns its individual stats.
+
+The combined view sums counts, Generation speed, throughput and other additive rates. Generation speed is null when no backend has a speed for the window. Prefill speed, service time, cache ratios and draft acceptance use their original denominators as weights. KV ratios use pool capacity. Oldest request age takes the maximum across contributing backends. Combined chart peaks for additive gauges sum each backend’s peak within the bucket, so the result is an upper bound. A combined bucket is Up when every backend is Up, Degraded when at least one reported metrics and some are Degraded, Down or missing, and Down when the observed backends are all Down. A bucket with no observations has null status. Combined events carry their source backend ID. Model, version, uptime and NPU details are available in the individual view.
 
 `GET /api/snapshot` returns `{ info: Info | null, cache: CacheInfo | null, latest: Sample | null, events: Event[] }`. `events` holds the 100 newest events.
 
@@ -172,10 +183,16 @@ Gauge columns show the mean in each bucket. Rate columns use counter changes ove
 
 `GET /api/stream` is Server-Sent Events. On connect, it sends `event: snapshot` with the `/api/snapshot` body. After that it sends `event: sample` (a `Sample`) each second, `event: info` when `Info` changes, `event: cache` after each `/cache` Scrape, `event: event` for each new `Event`, and `event: amend` for each stored past Sample that a completion spread changed. An `amend` carries `{"t": ms, "throughput": number|null, "prefill_throughput": number|null}`; the page replaces the two throughput fields of that Sample in the live buffer. It sends a `: keepalive` comment every 15 s.
 
+The combined stream sends combined samples about once per second and a fresh snapshot when its event list changes. The dashboard picks up past throughput amendments for the combined view on its regular series refresh.
+
 `GET /metrics` is the Prometheus re-export for ADR 0001. It shows the adjusted counters with the Halogen names, the current gauges, `halogen_dashboard_status{status="up|degraded|down"}` and `halogen_dashboard_restarts_total`.
+
+With multiple backends, all exported samples carry a `halogen_backend` label containing the ID. Use `?backend=<id>` to export only that backend.
 
 `GET /healthz` returns `200 ok` while the Collector runs.
 
 ## Storage
 
 SQLite (WAL) at `--db` (default `./data/halogen-dashboard.sqlite`). Raw Samples: 48 h. One-minute Rollups (min, mean, max of each Sample number field, last adjusted counters, worst status): 30 d. Events: 30 d. A prune task runs every 10 min.
+
+Each named backend uses its own database at `<db>.<id>.sqlite`. Single-server mode and the backend with ID `default` use `<db>` directly. The combined view queries the configured backends’ databases.

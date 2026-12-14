@@ -35,11 +35,22 @@ pub struct Frame {
     #[serde(default)]
     pub cache_counters: [Option<f64>; 6],
     pub kv_pool: Option<f64>,
+    #[serde(skip)]
+    pub rate_weights: RateWeights,
     // Rates never bridge an Outage, even when the endpoint counters survive.
     pub segment: i64,
     /// Completion spreads this Scrape detected, for the Store to record. Not stored.
     #[serde(skip)]
     pub spreads: Vec<Spread>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RateWeights {
+    pub prefill: f64,
+    pub requests: f64,
+    pub prompt_cache: f64,
+    pub draft: f64,
+    pub cache_lookups: f64,
 }
 
 /// Tokens that Halogen credited when requests finished, spread back over the wall
@@ -106,6 +117,10 @@ pub struct CounterTracker {
 }
 
 impl CounterTracker {
+    pub(crate) fn latest_frame(&self) -> Option<&Frame> {
+        self.history.back()
+    }
+
     /// One Scrape. `spreads` is the recorded completion-spread ledger of earlier
     /// Scrapes; spreads of this Scrape come back in `Frame::spreads`.
     pub fn sample(
@@ -288,6 +303,7 @@ impl CounterTracker {
             counters,
             cache_counters,
             kv_pool: pool,
+            rate_weights: Default::default(),
             segment: self.segment,
             spreads: new_spreads,
         };
@@ -305,7 +321,7 @@ impl CounterTracker {
         };
         if let Some(first) = self.history.front() {
             let last = frame.clone();
-            apply_rates(&mut frame.sample, first, &last, 30_000, ledger);
+            frame.rate_weights = apply_rates(&mut frame.sample, first, &last, 30_000, ledger);
         }
         self.history.push_back(frame.clone());
         (frame, restart)
@@ -350,16 +366,16 @@ pub fn apply_rates(
     last: &Frame,
     _window_ms: i64,
     spreads: &[Spread],
-) {
+) -> RateWeights {
     if first.segment != last.segment
         || first.sample.status == Status::Down
         || last.sample.status == Status::Down
     {
-        return;
+        return RateWeights::default();
     }
     let wall = (last.sample.t - first.sample.t) as f64 / 1000.0;
     if wall <= 0.0 {
-        return;
+        return RateWeights::default();
     }
     let mut d = [0.0; 11];
     for (i, v) in d.iter_mut().enumerate() {
@@ -379,18 +395,27 @@ pub fn apply_rates(
     sample.mean_service_time = ratio(d[7] + d[8], d[0]);
     sample.prompt_cache_hit_rate = ratio(d[3], d[3] + d[1]);
     sample.draft_acceptance = ratio(d[5], d[4]);
+    let mut weights = RateWeights {
+        prefill: d[7],
+        requests: d[0],
+        prompt_cache: d[3] + d[1],
+        draft: d[4],
+        cache_lookups: 0.0,
+    };
     let d: [Option<f64>; 6] = std::array::from_fn(|i| {
         first.cache_counters[i]
             .zip(last.cache_counters[i])
             .map(|(a, b)| (b - a).max(0.0))
     });
-    sample.cache_lookup_hit_rate = d[0]
-        .zip(d[1])
-        .and_then(|(hits, misses)| ratio(hits, hits + misses));
+    if let Some((hits, misses)) = d[0].zip(d[1]) {
+        weights.cache_lookups = hits + misses;
+        sample.cache_lookup_hit_rate = ratio(hits, weights.cache_lookups);
+    }
     sample.cache_evictions_per_min = d[2].map(|v| v / wall * 60.0);
     sample.cache_rewrites_per_min = d[3].map(|v| v / wall * 60.0);
     sample.cache_disk_hits_per_min = d[4].map(|v| v / wall * 60.0);
     sample.cache_disk_cut_backs_per_min = d[5].map(|v| v / wall * 60.0);
+    weights
 }
 
 #[cfg(test)]

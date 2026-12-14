@@ -1,6 +1,6 @@
 use crate::{
-    rates::{Frame, Spread, apply_rates, cache_totals, totals},
-    types::{Event, Sample, Status},
+    rates::{Frame, RateWeights, Spread, apply_rates, cache_totals, totals},
+    types::{Event, Sample, Status, Totals},
 };
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
@@ -42,7 +42,15 @@ pub const FIELDS: [&str; 25] = [
     "cache_disk_bytes",
 ];
 
-fn values(frame: &Frame) -> [Option<f64>; FIELDS.len()] {
+pub(crate) const MAXIMA: [(&str, usize); 5] = [
+    ("busy_slots_max", 0),
+    ("queued_max", 1),
+    ("kv_use_max", 4),
+    ("busy_for_max", 15),
+    ("kv_waiting_max", 16),
+];
+
+pub(crate) fn values(frame: &Frame) -> [Option<f64>; FIELDS.len()] {
     let s = &frame.sample;
     [
         s.busy_slots,
@@ -73,6 +81,39 @@ fn values(frame: &Frame) -> [Option<f64>; FIELDS.len()] {
         s.cache_disk_cut_backs_per_min,
         s.cache_disk_bytes,
     ]
+}
+
+pub(crate) struct SeriesPoint {
+    pub t: i64,
+    pub status: Option<Status>,
+    pub values: [Option<f64>; FIELDS.len()],
+    pub maxima: [Option<f64>; MAXIMA.len()],
+    pub weights: RateWeights,
+}
+
+pub(crate) struct Series {
+    pub from: i64,
+    pub to: i64,
+    pub step: i64,
+    pub source: &'static str,
+    pub points: Vec<SeriesPoint>,
+    pub totals: Totals,
+}
+
+impl Series {
+    pub fn into_json(self) -> Value {
+        let mut out = json!({"from":self.from,"to":self.to,"step":self.step,"source":self.source,
+            "totals_in_range":self.totals});
+        out["t"] = json!(self.points.iter().map(|p| p.t).collect::<Vec<_>>());
+        out["status"] = json!(self.points.iter().map(|p| p.status).collect::<Vec<_>>());
+        for (i, name) in FIELDS.into_iter().enumerate() {
+            out[name] = json!(self.points.iter().map(|p| p.values[i]).collect::<Vec<_>>());
+        }
+        for (i, (name, _)) in MAXIMA.into_iter().enumerate() {
+            out[name] = json!(self.points.iter().map(|p| p.maxima[i]).collect::<Vec<_>>());
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -364,6 +405,16 @@ impl Store {
         Ok(())
     }
     pub fn series(&self, from: i64, to: i64, step: Option<i64>, now: i64) -> Result<Value> {
+        Ok(self.series_data(from, to, step, now)?.into_json())
+    }
+
+    pub(crate) fn series_data(
+        &self,
+        from: i64,
+        to: i64,
+        step: Option<i64>,
+        now: i64,
+    ) -> Result<Series> {
         let (step, source) = selection(from, to, step, now)?;
         self.flush()?;
         let window = step.max(30_000);
@@ -419,27 +470,10 @@ impl Store {
                 frames.push(r.last);
             }
         }
-        let mut result =
-            json!({"from":from,"to":to,"step":step,"source":source,"t":[],"status":[]});
-        for name in FIELDS {
-            result[name] = json!([]);
-        }
-        for name in [
-            "busy_slots_max",
-            "queued_max",
-            "kv_use_max",
-            "busy_for_max",
-            "kv_waiting_max",
-        ] {
-            result[name] = json!([]);
-        }
+        let mut points = Vec::new();
         for t in (start..=to).step_by(step as usize) {
-            result["t"].as_array_mut().unwrap().push(json!(t));
             let r = buckets.get(&t);
-            result["status"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!(r.map(|r| r.status)));
+            let mut weights = RateWeights::default();
             let mut vs: [Option<f64>; FIELDS.len()] =
                 std::array::from_fn(|i| r.and_then(|r| r.stats[i].mean()));
             if let Some(r) = r {
@@ -454,7 +488,7 @@ impl Store {
                         .filter(|f| f.sample.t < last.sample.t);
                     let mut s = Sample::default();
                     if let Some(first) = first {
-                        apply_rates(&mut s, first, last, window, spreads);
+                        weights = apply_rates(&mut s, first, last, window, spreads);
                     }
                     vs[6..14].copy_from_slice(&[
                         s.gen_speed,
@@ -475,21 +509,16 @@ impl Store {
                     ]);
                 }
             }
-            for (name, v) in FIELDS.iter().zip(vs) {
-                result[*name].as_array_mut().unwrap().push(json!(v));
-            }
-            for (name, index) in [
-                ("busy_slots_max", 0),
-                ("queued_max", 1),
-                ("kv_use_max", 4),
-                ("busy_for_max", 15),
-                ("kv_waiting_max", 16),
-            ] {
-                result[name].as_array_mut().unwrap().push(json!(
+            points.push(SeriesPoint {
+                t,
+                status: r.map(|r| r.status),
+                values: vs,
+                maxima: MAXIMA.map(|(_, index)| {
                     r.filter(|r| r.status != Status::Down)
                         .and_then(|r| r.stats[index].max)
-                ));
-            }
+                }),
+                weights,
+            });
         }
         let first = frames
             .iter()
@@ -518,8 +547,14 @@ impl Store {
         }
         let mut totals = totals(&delta);
         cache_totals(&mut totals, &cache_delta);
-        result["totals_in_range"] = serde_json::to_value(totals)?;
-        Ok(result)
+        Ok(Series {
+            from,
+            to,
+            step,
+            source,
+            points,
+            totals,
+        })
     }
 }
 
