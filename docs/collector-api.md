@@ -28,7 +28,7 @@ Each Collector flag also reads an environment variable. `docker-compose.yml` set
 
 Log level: `RUST_LOG`. `fake-halogen` reads `FAKE_HALOGEN_LISTEN`, `FAKE_HALOGEN_SEED`, `FAKE_HALOGEN_SPEED` and `FAKE_HALOGEN_CHAOS`.
 
-`HALOGEN_BACKENDS` accepts a JSON array of `{ name, url, id?, api_key?, metrics_timeout_s? }` objects and overrides the single-server settings. IDs default to the name and must be unique. URLs and API keys stay in the Collector configuration.
+`HALOGEN_BACKENDS` accepts a JSON array of `{ name, url, id?, api_key?, metrics_timeout_s?, health_timeout_s? }` objects and overrides the single-server settings. IDs default to the name and must be unique. URLs and API keys stay in the Collector configuration.
 
 ## Scrape schedule
 
@@ -38,7 +38,7 @@ Log level: `RUST_LOG`. `fake-halogen` reads `FAKE_HALOGEN_LISTEN`, `FAKE_HALOGEN
 | `/health` | 5 s | 3 s |
 | `/cache` | 5 s | 3 s |
 
-Set the `/metrics` and `/health` intervals in seconds using `HALOGEN_METRICS_INTERVAL_S` and `HALOGEN_HEALTH_INTERVAL_S`. The intervals apply to every backend. Set `metrics_timeout_s` on a backend to change how long the Collector waits for that backend's `/metrics` response.
+Set the `/metrics` and `/health` intervals in seconds using `HALOGEN_METRICS_INTERVAL_S` and `HALOGEN_HEALTH_INTERVAL_S`. The intervals apply to every backend. Set `metrics_timeout_s` and `health_timeout_s` on a backend to change how many seconds the Collector waits for its `/metrics` and `/health` responses, respectively.
 
 A failed `/metrics` Scrape starts or continues an Outage. The Sample for that tick has `status: "down"` and `null` for all Halogen values.
 

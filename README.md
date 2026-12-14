@@ -78,7 +78,7 @@ HALOGEN_BACKENDS='[{"name":"halogen1","id":"default","url":"http://halogen1:8731
 
 Each backend has a public display `name`, a private `url`, and an optional `api_key` for authenticated Halogen servers. The dashboard and its API expose display names and IDs. The Collector uses URLs and keys to scrape the backends.
 
-Each backend can set `metrics_timeout_s` independently of the polling interval. The default timeout is two seconds. For a slower backend, add `"metrics_timeout_s":5` to its object in `HALOGEN_BACKENDS`.
+Each backend can set `metrics_timeout_s` and `health_timeout_s` independently of the polling intervals. The default timeouts are two seconds for `/metrics` and three seconds for `/health`. For a slower backend, add `"metrics_timeout_s":5` and `"health_timeout_s":5` to its object in `HALOGEN_BACKENDS` as needed.
 
 The optional `id` defaults to `name` and controls the history file and dashboard links. Use lowercase letters, digits, hyphens, or underscores for IDs. `all` is reserved. For display names with spaces or capital letters, set a separate ID. Keep IDs stable when renaming a backend. To carry existing single-server history forward, set `"id":"default"` on that same server. Additional SQLite files live alongside the configured database in the same volume.
 

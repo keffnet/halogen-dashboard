@@ -25,6 +25,7 @@ use std::{
 use tokio::{net::TcpListener, sync::broadcast, task::JoinHandle};
 
 const DEFAULT_METRICS_TIMEOUT_S: u64 = 2;
+const DEFAULT_HEALTH_TIMEOUT_S: u64 = 3;
 
 #[derive(rust_embed::RustEmbed)]
 #[folder = "../../web/dist/"]
@@ -285,13 +286,19 @@ impl App {
     }
     /// Like `start`, but sends `Authorization: Bearer <api_key>` when Halogen requires a key.
     pub fn start_with_key(&self, url: &str, api_key: Option<&str>) -> Result<Vec<JoinHandle<()>>> {
-        self.start_with_metrics_timeout(url, api_key, DEFAULT_METRICS_TIMEOUT_S)
+        self.start_with_timeouts(
+            url,
+            api_key,
+            DEFAULT_METRICS_TIMEOUT_S,
+            DEFAULT_HEALTH_TIMEOUT_S,
+        )
     }
-    fn start_with_metrics_timeout(
+    fn start_with_timeouts(
         &self,
         url: &str,
         api_key: Option<&str>,
         metrics_timeout_s: u64,
+        health_timeout_s: u64,
     ) -> Result<Vec<JoinHandle<()>>> {
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
@@ -307,7 +314,11 @@ impl App {
                 u64::from(self.intervals.metrics_s.get()),
                 metrics_timeout_s,
             ),
-            ("health", u64::from(self.intervals.health_s.get()), 3),
+            (
+                "health",
+                u64::from(self.intervals.health_s.get()),
+                health_timeout_s,
+            ),
             ("cache", 5, 3),
         ] {
             let app = self.clone();
@@ -442,6 +453,7 @@ pub struct BackendConfig {
     pub url: String,
     pub api_key: Option<String>,
     pub metrics_timeout_s: Option<NonZeroU32>,
+    pub health_timeout_s: Option<NonZeroU32>,
 }
 
 struct Backend {
@@ -569,13 +581,17 @@ pub async fn serve_backends_with_intervals(
 
     let mut tasks = Vec::new();
     for (backend, config) in backends.iter().zip(&configs) {
-        let timeout = config
+        let metrics_timeout = config
             .metrics_timeout_s
             .map_or(DEFAULT_METRICS_TIMEOUT_S, |value| u64::from(value.get()));
-        match backend.app.start_with_metrics_timeout(
+        let health_timeout = config
+            .health_timeout_s
+            .map_or(DEFAULT_HEALTH_TIMEOUT_S, |value| u64::from(value.get()));
+        match backend.app.start_with_timeouts(
             &config.url,
             config.api_key.as_deref(),
-            timeout,
+            metrics_timeout,
+            health_timeout,
         ) {
             Ok(handles) => tasks.extend(handles),
             Err(error) => {

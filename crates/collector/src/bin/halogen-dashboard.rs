@@ -14,7 +14,7 @@ struct Args {
     /// Halogen API key, sent as a Bearer token. Needed when Halogen requires a key.
     #[arg(long, env = "HALOGEN_API_KEY", hide_env_values = true)]
     halogen_api_key: Option<String>,
-    /// JSON array of backends with name, url and optional id, api_key and metrics_timeout_s.
+    /// JSON array of backends with name, url and optional id, api_key, metrics_timeout_s and health_timeout_s.
     #[arg(long, env = "HALOGEN_BACKENDS", hide_env_values = true)]
     halogen_backends: Option<String>,
     /// Seconds between /metrics scrapes on each backend.
@@ -66,7 +66,7 @@ async fn main() -> anyhow::Result<()> {
     let backends = args.halogen_backends.as_deref().filter(|s| !s.trim().is_empty())
         .map(serde_json::from_str)
         .transpose()
-        .map_err(|e| anyhow::anyhow!("Invalid HALOGEN_BACKENDS JSON at line {}, column {}: expected an array of objects with name, url and optional id, api_key and positive integer metrics_timeout_s", e.line(), e.column()))?;
+        .map_err(|e| anyhow::anyhow!("Invalid HALOGEN_BACKENDS JSON at line {}, column {}: expected an array of objects with name, url and optional id, api_key and positive integers metrics_timeout_s and health_timeout_s", e.line(), e.column()))?;
     let intervals = ScrapeIntervals {
         metrics_s: args.halogen_metrics_interval_s,
         health_s: args.halogen_health_interval_s,
