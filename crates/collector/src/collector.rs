@@ -3,7 +3,7 @@ use crate::{
     metrics::parse,
     rates::{CounterTracker, Frame, cache_totals, totals},
     storage::Store,
-    types::{Event, Info, Snapshot, Status, now_ms},
+    types::{Event, Info, ScrapeIntervals, Snapshot, Status, now_ms},
 };
 use anyhow::{Result, bail, ensure};
 use axum::{
@@ -17,11 +17,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
+    num::NonZeroU32,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{net::TcpListener, sync::broadcast, task::JoinHandle};
+
+const DEFAULT_METRICS_TIMEOUT_S: u64 = 2;
 
 #[derive(rust_embed::RustEmbed)]
 #[folder = "../../web/dist/"]
@@ -32,6 +35,7 @@ struct Assets;
 pub struct App {
     inner: Arc<Mutex<Inner>>,
     tx: broadcast::Sender<(String, Value)>,
+    intervals: ScrapeIntervals,
 }
 struct Inner {
     store: Store,
@@ -57,7 +61,10 @@ struct Checkpoint {
 
 impl App {
     pub fn new(db: impl AsRef<Path>) -> Result<Self> {
-        let store = Store::open(db)?;
+        Self::with_intervals(db, ScrapeIntervals::DEFAULT)
+    }
+    pub fn with_intervals(db: impl AsRef<Path>, intervals: ScrapeIntervals) -> Result<Self> {
+        let store = Store::open_with_metrics_interval(db, intervals.metrics_ms())?;
         store.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY,data TEXT NOT NULL)",
         )?;
@@ -90,6 +97,7 @@ impl App {
                 outage: p.outage,
             })),
             tx,
+            intervals,
         })
     }
     fn send<T: Serialize>(&self, kind: &str, value: &T) {
@@ -277,6 +285,14 @@ impl App {
     }
     /// Like `start`, but sends `Authorization: Bearer <api_key>` when Halogen requires a key.
     pub fn start_with_key(&self, url: &str, api_key: Option<&str>) -> Result<Vec<JoinHandle<()>>> {
+        self.start_with_metrics_timeout(url, api_key, DEFAULT_METRICS_TIMEOUT_S)
+    }
+    fn start_with_metrics_timeout(
+        &self,
+        url: &str,
+        api_key: Option<&str>,
+        metrics_timeout_s: u64,
+    ) -> Result<Vec<JoinHandle<()>>> {
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
             let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))?;
@@ -285,7 +301,15 @@ impl App {
         }
         let client = reqwest::Client::builder().default_headers(headers).build()?;
         let mut tasks = Vec::new();
-        for (surface, period, timeout) in [("metrics", 1, 2), ("health", 2, 3), ("cache", 5, 3)] {
+        for (surface, period, timeout) in [
+            (
+                "metrics",
+                u64::from(self.intervals.metrics_s.get()),
+                metrics_timeout_s,
+            ),
+            ("health", u64::from(self.intervals.health_s.get()), 3),
+            ("cache", 5, 3),
+        ] {
             let app = self.clone();
             let url = url.trim_end_matches('/').to_owned();
             let client = client.clone();
@@ -417,6 +441,7 @@ pub struct BackendConfig {
     pub id: Option<String>,
     pub url: String,
     pub api_key: Option<String>,
+    pub metrics_timeout_s: Option<NonZeroU32>,
 }
 
 struct Backend {
@@ -466,6 +491,15 @@ impl Dashboard {
 pub async fn serve_backends(
     listener: TcpListener,
     db: &Path,
+    configs: Vec<BackendConfig>,
+) -> Result<()> {
+    serve_backends_with_intervals(listener, db, ScrapeIntervals::DEFAULT, configs).await
+}
+
+pub async fn serve_backends_with_intervals(
+    listener: TcpListener,
+    db: &Path,
+    intervals: ScrapeIntervals,
     mut configs: Vec<BackendConfig>,
 ) -> Result<()> {
     ensure!(
@@ -528,17 +562,21 @@ pub async fn serve_backends(
             Ok(Backend {
                 id: id.into(),
                 name: config.name.clone(),
-                app: App::new(path)?,
+                app: App::with_intervals(path, intervals)?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
 
     let mut tasks = Vec::new();
     for (backend, config) in backends.iter().zip(&configs) {
-        match backend
-            .app
-            .start_with_key(&config.url, config.api_key.as_deref())
-        {
+        let timeout = config
+            .metrics_timeout_s
+            .map_or(DEFAULT_METRICS_TIMEOUT_S, |value| u64::from(value.get()));
+        match backend.app.start_with_metrics_timeout(
+            &config.url,
+            config.api_key.as_deref(),
+            timeout,
+        ) {
             Ok(handles) => tasks.extend(handles),
             Err(error) => {
                 for task in tasks {
@@ -730,7 +768,8 @@ async fn stream(
             yield Ok(SseEvent::default().event("snapshot").json_data(read_snapshot(backends)).unwrap());
             loop {
                 tokio::select! {
-                    _ = keepalive.tick() => yield Ok(SseEvent::default().comment("keepalive")),
+                    _ = keepalive.tick() => yield Ok(SseEvent::default()
+                        .comment("keepalive").event("heartbeat").data("null")),
                     message = rx.recv() => match message {
                         Ok((kind, value)) => yield Ok(SseEvent::default().event(kind).json_data(value).unwrap()),
                         Err(broadcast::error::RecvError::Lagged(_)) => {

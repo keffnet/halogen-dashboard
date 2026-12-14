@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
-use std::{net::SocketAddr, path::PathBuf};
+use halogen_dashboard::types::ScrapeIntervals;
+use std::{net::SocketAddr, num::NonZeroU32, path::PathBuf};
 
 #[derive(Parser)]
 #[command(version, about = "The sole Collector for Halogen metrics")]
@@ -13,9 +14,15 @@ struct Args {
     /// Halogen API key, sent as a Bearer token. Needed when Halogen requires a key.
     #[arg(long, env = "HALOGEN_API_KEY", hide_env_values = true)]
     halogen_api_key: Option<String>,
-    /// JSON array of backends with name, url, optional id and optional api_key.
+    /// JSON array of backends with name, url and optional id, api_key and metrics_timeout_s.
     #[arg(long, env = "HALOGEN_BACKENDS", hide_env_values = true)]
     halogen_backends: Option<String>,
+    /// Seconds between /metrics scrapes on each backend.
+    #[arg(long, env = "HALOGEN_METRICS_INTERVAL_S", default_value_t = ScrapeIntervals::DEFAULT.metrics_s)]
+    halogen_metrics_interval_s: NonZeroU32,
+    /// Seconds between /health scrapes on each backend.
+    #[arg(long, env = "HALOGEN_HEALTH_INTERVAL_S", default_value_t = ScrapeIntervals::DEFAULT.health_s)]
+    halogen_health_interval_s: NonZeroU32,
     #[arg(long, env = "HALOGEN_DASHBOARD_LISTEN", default_value = "0.0.0.0:8790")]
     listen: SocketAddr,
     #[arg(
@@ -59,14 +66,20 @@ async fn main() -> anyhow::Result<()> {
     let backends = args.halogen_backends.as_deref().filter(|s| !s.trim().is_empty())
         .map(serde_json::from_str)
         .transpose()
-        .map_err(|e| anyhow::anyhow!("Invalid HALOGEN_BACKENDS JSON at line {}, column {}: expected an array of objects with name, url, optional id and optional api_key", e.line(), e.column()))?;
+        .map_err(|e| anyhow::anyhow!("Invalid HALOGEN_BACKENDS JSON at line {}, column {}: expected an array of objects with name, url and optional id, api_key and positive integer metrics_timeout_s", e.line(), e.column()))?;
+    let intervals = ScrapeIntervals {
+        metrics_s: args.halogen_metrics_interval_s,
+        health_s: args.halogen_health_interval_s,
+    };
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    tracing::info!(listen=%args.listen, metrics_interval_s=%intervals.metrics_s, health_interval_s=%intervals.health_s, "Collector listening");
     if let Some(backends) = backends {
-        tracing::info!(listen=%args.listen, "Collector listening");
-        return halogen_dashboard::collector::serve_backends(listener, &args.db, backends).await;
+        return halogen_dashboard::collector::serve_backends_with_intervals(
+            listener, &args.db, intervals, backends,
+        )
+        .await;
     }
-    let app = halogen_dashboard::collector::App::new(&args.db)?;
-    tracing::info!(listen=%args.listen,"Collector started");
+    let app = halogen_dashboard::collector::App::with_intervals(&args.db, intervals)?;
     halogen_dashboard::collector::serve(
         listener,
         app,

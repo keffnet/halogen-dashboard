@@ -21,20 +21,24 @@ Each Collector flag also reads an environment variable. `docker-compose.yml` set
 | `--halogen-url` | `HALOGEN_URL` | `http://192.168.50.177:8731` |
 | `--halogen-api-key` | `HALOGEN_API_KEY` | none |
 | `--halogen-backends` | `HALOGEN_BACKENDS` | none |
+| `--halogen-metrics-interval-s` | `HALOGEN_METRICS_INTERVAL_S` | `5` |
+| `--halogen-health-interval-s` | `HALOGEN_HEALTH_INTERVAL_S` | `5` |
 | `--listen` | `HALOGEN_DASHBOARD_LISTEN` | `0.0.0.0:8790` |
 | `--db` | `HALOGEN_DASHBOARD_DB` | `./data/halogen-dashboard.sqlite` |
 
 Log level: `RUST_LOG`. `fake-halogen` reads `FAKE_HALOGEN_LISTEN`, `FAKE_HALOGEN_SEED`, `FAKE_HALOGEN_SPEED` and `FAKE_HALOGEN_CHAOS`.
 
-`HALOGEN_BACKENDS` accepts a JSON array of `{ name, url, id?, api_key? }` objects and overrides the single-server settings. IDs default to the name and must be unique. URLs and API keys stay in the Collector configuration.
+`HALOGEN_BACKENDS` accepts a JSON array of `{ name, url, id?, api_key?, metrics_timeout_s? }` objects and overrides the single-server settings. IDs default to the name and must be unique. URLs and API keys stay in the Collector configuration.
 
 ## Scrape schedule
 
-| Halogen surface | Interval | Timeout |
+| Halogen surface | Default interval | Default timeout |
 | --- | --- | --- |
-| `/metrics` | 1 s | 2 s |
-| `/health` | 2 s | 3 s |
+| `/metrics` | 5 s | 2 s |
+| `/health` | 5 s | 3 s |
 | `/cache` | 5 s | 3 s |
+
+Set the `/metrics` and `/health` intervals in seconds using `HALOGEN_METRICS_INTERVAL_S` and `HALOGEN_HEALTH_INTERVAL_S`. The intervals apply to every backend. Set `metrics_timeout_s` on a backend to change how long the Collector waits for that backend's `/metrics` response.
 
 A failed `/metrics` Scrape starts or continues an Outage. The Sample for that tick has `status: "down"` and `null` for all Halogen values.
 
@@ -158,7 +162,7 @@ The combined view sums counts, Generation speed, throughput and other additive r
 
 `GET /api/snapshot` returns `{ info: Info | null, cache: CacheInfo | null, latest: Sample | null, events: Event[] }`. `events` holds the 100 newest events.
 
-`GET /api/series?from=<ms>&to=<ms>&step=<ms>` returns a columnar series. `step` is optional. The default makes about 1,000 points. The minimum is 1,000 ms. The Collector uses raw Samples when `from` is in the last 48 h and `step` is less than 60 s. Otherwise it uses Rollups.
+`GET /api/series?from=<ms>&to=<ms>&step=<ms>` returns a columnar series. By default it makes up to about 1,000 points using buckets at least as wide as the configured `/metrics` interval. An explicit `step` has a minimum of 1,000 ms. The Collector uses raw Samples when `from` is in the last 48 h and `step` is less than 60 s. Otherwise it uses Rollups.
 
 ```ts
 interface Series {
@@ -184,7 +188,7 @@ Gauge columns show the mean in each bucket. Rate columns use counter changes ove
 
 `GET /api/events?from=<ms>&to=<ms>` returns `Event[]`, oldest first.
 
-`GET /api/stream` is Server-Sent Events. On connect, it sends `event: snapshot` with the `/api/snapshot` body. After that it sends `event: sample` (a `Sample`) each second, `event: info` when `Info` changes, `event: cache` after each `/cache` Scrape, `event: event` for each new `Event`, and `event: amend` for each stored past Sample that a completion spread changed. An `amend` carries `{"t": ms, "throughput": number|null, "prefill_throughput": number|null}`; the page replaces the two throughput fields of that Sample in the live buffer. It sends a `: keepalive` comment every 15 s.
+`GET /api/stream` is Server-Sent Events. On connect, it sends `event: snapshot` with the `/api/snapshot` body. After that it sends `event: sample` (a `Sample`) after each `/metrics` Scrape, `event: info` when `Info` changes, `event: cache` after each `/cache` Scrape, `event: event` for each new `Event`, and `event: amend` for each stored past Sample that a completion spread changed. An `amend` carries `{"t": ms, "throughput": number|null, "prefill_throughput": number|null}`; the page replaces the two throughput fields of that Sample in the live buffer. Individual streams send a `heartbeat` event with a `: keepalive` comment every 15 s.
 
 The combined stream sends combined samples about once per second and a fresh snapshot when its event list changes. The dashboard picks up past throughput amendments for the combined view on its regular series refresh.
 

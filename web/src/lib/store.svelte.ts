@@ -249,9 +249,11 @@ class Dashboard {
       this.conn = this.everConnected ? 'reconnecting' : 'connecting';
       if (es.readyState === EventSource.CLOSED) this.scheduleRetry();
     };
-    es.onmessage = () => {
+    const touchConnection = (): void => {
       if (this.es === es) this.lastMessage = Date.now();
     };
+    es.onmessage = touchConnection;
+    es.addEventListener('heartbeat', touchConnection);
     const listen = <T>(name: string, handle: (value: T | null) => void): void => {
       es.addEventListener(name, (e) => {
         if (this.es !== es) return;
@@ -330,7 +332,7 @@ class Dashboard {
     this.liveLoading = true;
     const to = Date.now();
     try {
-      const s = await fetchSeries(this.backend, to - LIVE_MS, to, 1000, ac.signal);
+      const s = await fetchSeries(this.backend, to - LIVE_MS, to, ac.signal);
       if (ac.signal.aborted) return;
       this.live.load(s);
       this.liveTotalsBase = s.totals_in_range;
@@ -372,7 +374,7 @@ class Dashboard {
     const from = to - def.ms;
     try {
       const [s, ev] = await Promise.all([
-        fetchSeries(this.backend, from, to, undefined, ac.signal),
+        fetchSeries(this.backend, from, to, ac.signal),
         fetchEvents(this.backend, from, to, ac.signal),
       ]);
       if (ac.signal.aborted || this.range !== def.id) return;

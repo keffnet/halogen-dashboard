@@ -1,6 +1,6 @@
 # Halogen Dashboard
 
-A live dashboard for one or more Halogen LLM inference servers. One Rust process (the Collector) reads each backend every second, keeps its history in SQLite and sends live data to the web page.
+A live dashboard for one or more Halogen LLM inference servers. One Rust process (the Collector) reads metrics from each backend every five seconds by default, keeps its history in SQLite and sends live data to the web page.
 
 ![Live view, dark theme](docs/screenshots/live-dark.png)
 
@@ -58,6 +58,8 @@ The data is in the `halogen-dashboard-data` volume.
 | `HALOGEN_URL` | `http://192.168.50.177:8731` | Base URL for single-server mode |
 | `HALOGEN_API_KEY` | none | Halogen API key, sent as a Bearer token. Set it when Halogen requires a key |
 | `HALOGEN_BACKENDS` | none | JSON array of named backends. Takes precedence over the single-server settings |
+| `HALOGEN_METRICS_INTERVAL_S` | `5` | Seconds between `/metrics` scrapes on each backend |
+| `HALOGEN_HEALTH_INTERVAL_S` | `5` | Seconds between `/health` scrapes on each backend |
 | `HALOGEN_DASHBOARD_BIND` | `127.0.0.1` | Host address for the port |
 | `HALOGEN_DASHBOARD_PORT` | `8790` | Host port |
 | `RUST_LOG` | `info` | Log level |
@@ -75,6 +77,8 @@ HALOGEN_BACKENDS='[{"name":"halogen1","id":"default","url":"http://halogen1:8731
 ```
 
 Each backend has a public display `name`, a private `url`, and an optional `api_key` for authenticated Halogen servers. The dashboard and its API expose display names and IDs. The Collector uses URLs and keys to scrape the backends.
+
+Each backend can set `metrics_timeout_s` independently of the polling interval. The default timeout is two seconds. For a slower backend, add `"metrics_timeout_s":5` to its object in `HALOGEN_BACKENDS`.
 
 The optional `id` defaults to `name` and controls the history file and dashboard links. Use lowercase letters, digits, hyphens, or underscores for IDs. `all` is reserved. For display names with spaces or capital letters, set a separate ID. Keep IDs stable when renaming a backend. To carry existing single-server history forward, set `"id":"default"` on that same server. Additional SQLite files live alongside the configured database in the same volume.
 

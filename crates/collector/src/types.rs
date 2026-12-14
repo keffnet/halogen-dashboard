@@ -1,5 +1,23 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::num::NonZeroU32;
+
+#[derive(Clone, Copy)]
+pub struct ScrapeIntervals {
+    pub metrics_s: NonZeroU32,
+    pub health_s: NonZeroU32,
+}
+
+impl ScrapeIntervals {
+    pub const DEFAULT: Self = Self {
+        metrics_s: NonZeroU32::new(5).unwrap(),
+        health_s: NonZeroU32::new(5).unwrap(),
+    };
+
+    pub(crate) fn metrics_ms(self) -> i64 {
+        i64::from(self.metrics_s.get()) * 1_000
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]

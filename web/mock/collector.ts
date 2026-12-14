@@ -41,6 +41,7 @@ interface Totals {
 type Next = (err?: unknown) => void;
 
 const SEC = 1000;
+const SAMPLE_INTERVAL = 5 * SEC;
 const MIN = 60 * SEC;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
@@ -452,7 +453,7 @@ const NEW_COLS = new Set<string>([...NEW_FIELDS, 'busy_for_max', 'kv_waiting_max
 const RANK: Record<Status, number> = { up: 0, degraded: 1, down: 2 };
 
 function series(from: number, to: number, stepIn: number | null) {
-  let step = stepIn ?? Math.ceil((to - from) / 1000);
+  let step = stepIn ?? Math.max(SAMPLE_INTERVAL, Math.ceil((to - from) / 1000));
   step = Math.max(SEC, step);
   const raw = from >= Date.now() - 48 * HOUR && step < MIN;
   if (raw) step = Math.ceil(step / SEC) * SEC;
@@ -515,7 +516,7 @@ function series(from: number, to: number, stepIn: number | null) {
 }
 
 function snapshot(now: number) {
-  const latestT = Math.floor(now / SEC) * SEC;
+  const latestT = Math.floor(now / SAMPLE_INTERVAL) * SAMPLE_INTERVAL;
   return {
     info: info(now),
     cache: cache(now),
@@ -561,12 +562,11 @@ function stream(req: IncomingMessage, res: ServerResponse): void {
   res.write('retry: 2000\n\n');
   send(res, 'snapshot', snapshot(Date.now()));
   streams.add(res);
-  let lastT = Math.floor(Date.now() / SEC) * SEC;
+  let lastT = Math.floor(Date.now() / SAMPLE_INTERVAL) * SAMPLE_INTERVAL;
   let lastInfo = JSON.stringify(info(lastT));
-  let ticks = 0;
   const timer = setInterval(() => {
     const now = Date.now();
-    const t = Math.floor(now / SEC) * SEC;
+    const t = Math.floor(now / SAMPLE_INTERVAL) * SAMPLE_INTERVAL;
     if (t <= lastT) return;
     for (const e of eventsBetween(lastT + 1, t)) send(res, 'event', e);
     lastT = t;
@@ -578,7 +578,10 @@ function stream(req: IncomingMessage, res: ServerResponse): void {
       lastInfo = inf;
     }
     if (s.status !== 'down' && t % (5 * SEC) === 0) send(res, 'cache', cache(t));
-    if (++ticks % 15 === 0) res.write(': keepalive\n\n');
+    if (t % (15 * SEC) === 0) {
+      res.write(': keepalive\n');
+      send(res, 'heartbeat', null);
+    }
   }, 250);
   const done = () => {
     clearInterval(timer);

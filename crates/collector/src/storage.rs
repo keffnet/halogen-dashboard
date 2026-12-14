@@ -1,6 +1,6 @@
 use crate::{
     rates::{Frame, RateWeights, Spread, apply_rates, cache_totals, totals},
-    types::{Event, Sample, Status, Totals},
+    types::{Event, Sample, ScrapeIntervals, Status, Totals},
 };
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
@@ -194,12 +194,19 @@ impl Rollup {
 pub struct Store {
     pub conn: Connection,
     pending: Option<Rollup>,
+    metrics_interval_ms: i64,
     /// Completion spreads, oldest first. Amends stored history; kept in memory
     /// and in the `spreads` table so amends survive a Collector restart.
     spreads: Vec<Spread>,
 }
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_metrics_interval(path, ScrapeIntervals::DEFAULT.metrics_ms())
+    }
+    pub(crate) fn open_with_metrics_interval(
+        path: impl AsRef<Path>,
+        metrics_interval_ms: i64,
+    ) -> Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
@@ -224,6 +231,7 @@ impl Store {
         Ok(Self {
             conn,
             pending,
+            metrics_interval_ms,
             spreads,
         })
     }
@@ -285,9 +293,10 @@ impl Store {
             .conn
             .prepare("SELECT data FROM raw WHERE t>=?1 AND t<=?2 ORDER BY t")?;
         let frames: Vec<Frame> = stmt
-            .query_map(params![from - window - 2000, to], |row| {
-                row.get::<_, String>(0)
-            })?
+            .query_map(
+                params![from - window - 2 * self.metrics_interval_ms, to],
+                |row| row.get::<_, String>(0),
+            )?
             .map(|s| Ok(serde_json::from_str(&s?)?))
             .collect::<Result<Vec<Frame>>>()?;
         let cut = self.spreads.partition_point(|s| {
@@ -415,7 +424,7 @@ impl Store {
         step: Option<i64>,
         now: i64,
     ) -> Result<Series> {
-        let (step, source) = selection(from, to, step, now)?;
+        let (step, source) = select_series(from, to, step, now, self.metrics_interval_ms)?;
         self.flush()?;
         let window = step.max(30_000);
         let start = from.div_euclid(step) * step;
@@ -432,9 +441,10 @@ impl Store {
             let mut stmt = self
                 .conn
                 .prepare("SELECT data FROM raw WHERE t>=?1 AND t<=?2 ORDER BY t")?;
-            let rows = stmt.query_map(params![start - window - 2000, to], |r| {
-                r.get::<_, String>(0)
-            })?;
+            let rows = stmt.query_map(
+                params![start - window - 2 * self.metrics_interval_ms, to],
+                |r| r.get::<_, String>(0),
+            )?;
             for row in rows {
                 let f: Frame = serde_json::from_str(&row?)?;
                 if f.sample.t >= from {
@@ -559,11 +569,23 @@ impl Store {
 }
 
 pub fn selection(from: i64, to: i64, step: Option<i64>, now: i64) -> Result<(i64, &'static str)> {
+    select_series(from, to, step, now, ScrapeIntervals::DEFAULT.metrics_ms())
+}
+
+fn select_series(
+    from: i64,
+    to: i64,
+    step: Option<i64>,
+    now: i64,
+    metrics_interval_ms: i64,
+) -> Result<(i64, &'static str)> {
     if to < from || from < 0 {
         bail!("from must be nonnegative and not after to");
     }
     let span = to.checked_sub(from).context("range is too large")?;
-    let step = step.unwrap_or((span / 1000).max(1000)).max(1000);
+    let step = step
+        .unwrap_or((span / 1000).max(metrics_interval_ms.min(RETAIN_MS)))
+        .max(1000);
     if step > RETAIN_MS {
         bail!("step must not exceed 30 days");
     }
@@ -640,6 +662,10 @@ mod tests {
         let now = RETAIN_MS;
         assert_eq!(
             selection(now - 100_000, now, None, now).unwrap(),
+            (5000, "raw")
+        );
+        assert_eq!(
+            selection(now - 100_000, now, Some(1000), now).unwrap(),
             (1000, "raw")
         );
         assert_eq!(

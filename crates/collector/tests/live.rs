@@ -186,13 +186,25 @@ async fn independent_health_and_cache_failures_do_not_create_an_outage() {
     let collector_task = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    tokio::time::sleep(Duration::from_millis(2200)).await;
-    let snapshot: Value = reqwest::get(format!("{url}/api/snapshot"))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let client = reqwest::Client::new();
+    let snapshot = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let snapshot: Value = client
+                .get(format!("{url}/api/snapshot"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if snapshot["latest"]["status"] == "degraded" {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
     for task in scrapes {
         task.abort();
     }
@@ -238,7 +250,7 @@ async fn sse_sends_keepalive_even_while_samples_arrive() {
     let result = tokio::time::timeout(Duration::from_secs(18), async {
         while let Some(chunk) = response.chunk().await.unwrap() {
             received.push_str(&String::from_utf8_lossy(&chunk));
-            if received.contains(": keepalive") {
+            if received.contains("event: heartbeat") {
                 break;
             }
         }
@@ -248,6 +260,7 @@ async fn sse_sends_keepalive_even_while_samples_arrive() {
     task.abort();
     assert!(result.is_ok());
     assert!(received.contains(": keepalive"));
+    assert!(received.contains("event: heartbeat"));
     assert!(received.contains("event: sample"));
     assert!(received.starts_with("event: snapshot"));
 }

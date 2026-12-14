@@ -1,6 +1,6 @@
 // Columnar time buffer in the shape that uPlot reads. It is not reactive on
 // purpose: the store bumps a version number after each change, and the charts
-// redraw from these arrays. This keeps 1 Hz updates free of proxy overhead.
+// redraw from these arrays. Sample updates stay free of proxy overhead.
 
 import {
   SERIES_FIELDS,
@@ -21,7 +21,7 @@ export class TimeBuffer {
   t: number[] = [];
   status: (Status | null)[] = [];
   cols: Record<SeriesField, Column>;
-  step = 1000;
+  step = 5000;
   source: 'raw' | 'rollup' = 'raw';
 
   constructor() {
@@ -51,7 +51,7 @@ export class TimeBuffer {
   /** Replace the content with a Series. Inserts null rows where points are missing, so lines break. */
   load(s: Series): void {
     this.clear();
-    this.step = Math.max(1000, s.step || 1000);
+    this.step = Math.max(1000, s.step || this.step);
     this.source = s.source;
     const n = s.t.length;
     for (let i = 0; i < n; i++) {
