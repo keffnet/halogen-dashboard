@@ -39,7 +39,7 @@ struct Inner {
     snapshot: Snapshot,
     gauges: std::collections::BTreeMap<String, f64>,
     health_status: Status,
-    /// Why the Status is Degraded, for Event.detail. None when Up.
+    /// Why the latest health check was Degraded. None when Up.
     health_detail: Option<String>,
     uptime_since: Option<i64>,
     last_scrape_ok: Option<i64>,
@@ -110,29 +110,32 @@ impl App {
         Ok(())
     }
     pub fn scrape_metrics(&self, t: i64, text: Option<&str>) -> Result<()> {
+        self.record_metrics(t, text.ok_or("Halogen /metrics did not answer"))
+    }
+    fn record_metrics(&self, t: i64, result: Result<&str, &str>) -> Result<()> {
         let mut i = self.inner.lock().unwrap();
         let old_status = i.snapshot.latest.as_ref().map(|s| s.status);
-        let status = if text.is_some() {
-            i.health_status
-        } else {
-            Status::Down
+        let (status, detail) = match result {
+            Ok(_) => (i.health_status, i.health_detail.clone()),
+            Err(detail) => (Status::Down, Some(detail.to_owned())),
         };
         // Spreads of earlier Scrapes that can reach into this Sample's rate window.
         // A spread that finished more than a minute ago has already ended before
         // the window, so only the recent ledger matters here.
         let ledger = i.store.spreads_from(t - 60_000).to_vec();
-        let (frame, restart) = i.tracker.sample(t, text, status, &ledger);
+        let (mut frame, restart) = i.tracker.sample(t, result.ok(), status, &ledger);
+        frame.sample.status_detail = detail;
         if restart {
             self.record_event(&mut i, Event::new(t, "restart"))?;
             i.uptime_since = Some(t);
         }
-        if text.is_none() && !i.outage {
+        if result.is_err() && !i.outage {
             let mut e = Event::new(t, "outage_start");
-            e.detail = Some("Halogen /metrics did not answer".into());
+            e.detail = frame.sample.status_detail.clone();
             self.record_event(&mut i, e)?;
             i.outage = true;
         }
-        if let Some(text) = text {
+        if let Ok(text) = result {
             if i.outage {
                 self.record_event(&mut i, Event::new(t, "outage_end"))?;
                 i.uptime_since = Some(t);
@@ -150,11 +153,7 @@ impl App {
             let mut e = Event::new(t, "status_change");
             e.from = Some(old);
             e.to = Some(status);
-            e.detail = match status {
-                Status::Degraded => i.health_detail.clone(),
-                Status::Down => Some("Halogen /metrics did not answer".into()),
-                Status::Up => None,
-            };
+            e.detail = frame.sample.status_detail.clone();
             self.record_event(&mut i, e)?;
         }
         let uptime = i.uptime_since;
@@ -190,12 +189,15 @@ impl App {
         }
         Ok(())
     }
-    fn scrape_health(&self, health: Option<Value>, model: Option<String>) {
+    fn scrape_health(&self, health: Result<Value, String>, model: Option<String>) {
         let mut i = self.inner.lock().unwrap();
-        let Some(h) = health else {
-            i.health_status = Status::Degraded;
-            i.health_detail = Some("Halogen /health did not answer".into());
-            return;
+        let h = match health {
+            Ok(h) => h,
+            Err(detail) => {
+                i.health_status = Status::Degraded;
+                i.health_detail = Some(detail);
+                return;
+            }
         };
         i.health_detail = degraded_reason(&h);
         i.health_status = if i.health_detail.is_some() {
@@ -293,31 +295,38 @@ impl App {
                 let mut model = None;
                 loop {
                     interval.tick().await;
+                    let describe_error = |e| scrape_error(surface, timeout, e);
                     let response = client
                         .get(format!("{url}/{surface}"))
                         .timeout(Duration::from_secs(timeout))
                         .send()
                         .await
-                        .and_then(reqwest::Response::error_for_status);
+                        .and_then(reqwest::Response::error_for_status)
+                        .map_err(describe_error);
                     match surface {
                         "metrics" => {
-                            let text = match response {
-                                Ok(r) => r.text().await.ok(),
-                                Err(_) => None,
-                            };
-                            let text = text.filter(|t| {
-                                let m = parse(t);
-                                m.contains_key("llamacpp:prompt_tokens_total")
-                                    && m.contains_key("llamacpp:tokens_predicted_total")
-                            });
-                            if let Err(e) = app.scrape_metrics(now_ms(), text.as_deref()) {
+                            let metrics = async {
+                                let text = response?.text().await.map_err(describe_error)?;
+                                let m = parse(&text);
+                                if !m.contains_key("llamacpp:prompt_tokens_total")
+                                    || !m.contains_key("llamacpp:tokens_predicted_total")
+                                {
+                                    return Err(
+                                        "Halogen /metrics omitted required token counters".into()
+                                    );
+                                }
+                                Ok(text)
+                            }
+                            .await;
+                            let metrics = metrics.as_deref().map_err(String::as_str);
+                            if let Err(e) = app.record_metrics(now_ms(), metrics) {
                                 tracing::error!(error=%e,"Cannot store Sample");
                             }
                         }
                         "health" => {
                             let health = match response {
-                                Ok(r) => r.json::<Value>().await.ok(),
-                                Err(_) => None,
+                                Ok(r) => r.json::<Value>().await.map_err(describe_error),
+                                Err(detail) => Err(detail),
                             };
                             if model.is_none()
                                 && let Ok(r) = client
@@ -363,6 +372,25 @@ pub async fn serve(
     api_key: Option<&str>,
 ) -> Result<()> {
     serve_router(listener, app.router(), app.start_with_key(url, api_key)?).await
+}
+
+fn scrape_error(surface: &str, timeout_s: u64, error: reqwest::Error) -> String {
+    let reason = if let Some(status) = error.status() {
+        format!("returned HTTP {}", status.as_u16())
+    } else if error.is_timeout() {
+        format!("timed out after {timeout_s} s")
+    } else if error.is_connect() {
+        "could not connect".into()
+    } else if error.is_decode() {
+        "returned invalid JSON".into()
+    } else if error.is_body() {
+        "response body could not be read".into()
+    } else if error.is_redirect() {
+        "redirect failed".into()
+    } else {
+        "request failed".into()
+    };
+    format!("Halogen /{surface} {reason}")
 }
 
 async fn serve_router(
@@ -749,8 +777,8 @@ mod backend_tests {
         let a = App::new(":memory:").unwrap();
         let b = App::new(":memory:").unwrap();
         let health = json!({"model": "test-model", "engine": {"responds": true}});
-        a.scrape_health(Some(health.clone()), None);
-        b.scrape_health(Some(health), None);
+        a.scrape_health(Ok(health.clone()), None);
+        b.scrape_health(Ok(health), None);
         let metrics = |slots, pool, used, requests, tokens, seconds| {
             format!(
                 "llamacpp:requests_processing {slots}\nhalogen:kv_pool_positions {pool}\nllamacpp:kv_cache_usage_ratio {used}\n\

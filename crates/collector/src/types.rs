@@ -66,6 +66,8 @@ impl Totals {
 pub struct Sample {
     pub t: i64,
     pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
     pub busy_slots: Option<f64>,
     pub queued: Option<f64>,
     pub kv_used: Option<f64>,

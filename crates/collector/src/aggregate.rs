@@ -190,6 +190,7 @@ impl Live {
         Some(Sample {
             t: self.t?.div_euclid(1000) * 1000,
             status,
+            status_detail: None,
             busy_slots,
             queued,
             kv_used,

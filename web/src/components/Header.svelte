@@ -9,7 +9,7 @@
   const status = $derived(dash.latest?.status ?? null);
   const reason = $derived(dash.isAggregate
     ? status === 'degraded' ? 'Some backends are unavailable or degraded' : status === 'down' ? 'No backends reporting metrics' : ''
-    : statusReason(status, info));
+    : dash.latest?.status_detail ?? statusReason(status, info));
   const version = $derived.by(() => {
     if (!info) return DASH;
     return info.version_api === info.version_engine
@@ -54,7 +54,7 @@
     {/if}
     <div class="status s-{status ?? 'none'}" role="status">
       <span class="pill"><span class="dot" aria-hidden="true"></span>{status ? STATUS_LABEL[status] : 'No data'}</span>
-      <span class="reason">{reason}</span>
+      <span class="reason" title={reason || undefined}>{reason}</span>
     </div>
   </div>
 

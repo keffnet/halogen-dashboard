@@ -38,6 +38,8 @@ Log level: `RUST_LOG`. `fake-halogen` reads `FAKE_HALOGEN_LISTEN`, `FAKE_HALOGEN
 
 A failed `/metrics` Scrape starts or continues an Outage. The Sample for that tick has `status: "down"` and `null` for all Halogen values.
 
+A failed `/health` Scrape makes the next successful `/metrics` Sample Degraded. The status badge and status-change events distinguish request timeouts, HTTP errors, and unreadable or invalid responses.
+
 ## Rate calculation
 
 The Collector keeps **adjusted counters**. An adjusted counter goes up for all time. At a Restart (one of the original request, token or seconds counters goes down), the Collector adds the last value before the Restart to an offset for each counter. A decrease in a cache counter adds its last adjusted value to its offset, but does not cause a Restart event.
@@ -80,6 +82,7 @@ type Status = "up" | "degraded" | "down";
 interface Sample {
   t: number;                 // Unix time, ms
   status: Status;
+  status_detail?: string;    // diagnostic for individual backend samples
   busy_slots: number | null; // llamacpp:requests_processing
   queued: number | null;     // llamacpp:requests_deferred
   kv_used: number | null;    // llamacpp:kv_cache_tokens

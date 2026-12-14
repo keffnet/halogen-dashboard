@@ -26,6 +26,7 @@ export interface Totals {
 export interface Sample {
   t: number;
   status: Status;
+  status_detail?: string;
   busy_slots: number | null;
   queued: number | null;
   kv_used: number | null;

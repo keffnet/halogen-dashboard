@@ -199,6 +199,10 @@ async fn independent_health_and_cache_failures_do_not_create_an_outage() {
     halogen_task.abort();
     collector_task.abort();
     assert_eq!(snapshot["latest"]["status"], "degraded");
+    assert_eq!(
+        snapshot["latest"]["status_detail"],
+        "Halogen /health returned HTTP 503"
+    );
     assert!(snapshot["latest"]["totals"].is_object());
     assert!(snapshot["cache"].is_null());
     assert!(
@@ -290,5 +294,9 @@ async fn api_key_is_sent_as_bearer_token() {
     }
     halogen_task.abort();
     assert!(!latest[0]["totals"].is_object(), "metrics read without the key");
+    assert_eq!(
+        latest[0]["status_detail"],
+        "Halogen /metrics returned HTTP 401"
+    );
     assert!(latest[1]["totals"].is_object(), "key not sent as a Bearer token");
 }
